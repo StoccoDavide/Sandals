@@ -346,6 +346,21 @@ namespace Sandals
     {return VectorX::Zero(this->path_constraints_number());}
 
     /**
+    * Get the lower bounds of the path constraints at the stage points, used by the transcriptions
+    * that also impose them there (default: the bounds at the nodes). A row with infinite bounds on
+    * both sides is not imposed at the stage points, e.g., an equality meant for the nodes only.
+    * \return The lower bounds (size \f$ n_g \f$).
+    */
+    virtual VectorX stage_path_constraints_lower() const {return this->path_constraints_lower();}
+
+    /**
+    * Get the upper bounds of the path constraints at the stage points (default: the bounds at the
+    * nodes). See stage_path_constraints_lower().
+    * \return The upper bounds (size \f$ n_g \f$).
+    */
+    virtual VectorX stage_path_constraints_upper() const {return this->path_constraints_upper();}
+
+    /**
     * Evaluate the Jacobian of the path constraints with respect to \f$ [\mathbf{x}; \mathbf{u}] \f$.
     * \param[in] x States \f$ \mathbf{x} \f$.
     * \param[in] u Controls \f$ \mathbf{u} \f$.

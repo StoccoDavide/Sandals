@@ -168,6 +168,41 @@ TEST(Collocation, StagePathConstraintsValues) {
   }
 }
 
+// Van der Pol with bounds on the path constraint that differ between the nodes and the stage points
+class VanDerPolStageBounds : public VanDerPolOCP
+{
+public:
+  using VanDerPolOCP::VanDerPolOCP;
+  VectorX stage_path_constraints_lower() const override {return VectorX::Constant(1, -INFTY);}
+  VectorX stage_path_constraints_upper() const override {return VectorX::Constant(1, INFTY);}
+};
+
+TEST(Collocation, StagePathBounds) {
+  // By default the stage points take the bounds of the nodes; a problem can override them (here, the
+  // path constraint is left free at the stage points)
+  RadauIIA5Tableau<Real> const tableau;
+  Real const inf{std::numeric_limits<Real>::infinity()};
+  auto const check = [&tableau, inf] (std::shared_ptr<OptimalControlProblem<Real, 2, 1>> const & ocp, bool const free) {
+    Collocation<Real, 3, 2, 1> nlp(ocp, tableau, 4);
+    nlp.enable_stage_path();
+    VectorX z_l, z_u, c_l, c_u;
+    nlp.bounds(z_l, z_u, c_l, c_u);
+    VectorX const g_l{ocp->path_constraints_lower()}, g_u{ocp->path_constraints_upper()};
+    for (Integer k{0}; k <= 4; ++k) {
+      EXPECT_EQ(c_l(nlp.path_row(k)), g_l(0));
+      EXPECT_EQ(c_u(nlp.path_row(k)), g_u(0));
+    }
+    for (Integer k{0}; k < 4; ++k) {
+      for (Integer i{0}; i < 3; ++i) {
+        EXPECT_EQ(c_l(nlp.stage_path_row(k, i)), free ? -inf : g_l(0));
+        EXPECT_EQ(c_u(nlp.stage_path_row(k, i)), free ? inf : g_u(0));
+      }
+    }
+  };
+  check(std::make_shared<VanDerPolOCP>(1.0), false);
+  check(std::make_shared<VanDerPolStageBounds>(1.0), true);
+}
+
 TEST(Collocation, VanDerPolFiniteDifferencesDefaults) {
   // All derivatives of the problem come from the finite differences defaults (looser tolerance)
   auto ocp = std::make_shared<VanDerPolOCPValuesOnly>(1.0);

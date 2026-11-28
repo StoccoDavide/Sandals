@@ -532,10 +532,12 @@ namespace Sandals
           c_upper.segment(this->path_row(k), this->m_ng) = g_upper;
         }
         if (this->m_stage_path) {
+          VectorX const s_lower{this->m_problem->stage_path_constraints_lower()};
+          VectorX const s_upper{this->m_problem->stage_path_constraints_upper()};
           for (Integer k{0}; k < this->m_n; ++k) {
             for (Integer i{0}; i < S; ++i) {
-              c_lower.segment(this->stage_path_row(k, i), this->m_ng) = g_lower;
-              c_upper.segment(this->stage_path_row(k, i), this->m_ng) = g_upper;
+              c_lower.segment(this->stage_path_row(k, i), this->m_ng) = s_lower;
+              c_upper.segment(this->stage_path_row(k, i), this->m_ng) = s_upper;
             }
           }
         }
