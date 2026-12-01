@@ -96,7 +96,7 @@ class ScaledNLP
   VectorX unscale(VectorX const & w) const {return w.cwiseQuotient(m_z);}
 
 public:
-  explicit ScaledNLP(NLP & nlp) : m_nlp(nlp) {nlp.scaling(m_z, m_c);}
+  explicit ScaledNLP(NLP & nlp) : m_nlp(nlp) {nlp_scaling(nlp, m_z, m_c);}
 
   Integer variables_number() const {return m_nlp.variables_number();}
   Integer constraints_number() const {return m_nlp.constraints_number();}

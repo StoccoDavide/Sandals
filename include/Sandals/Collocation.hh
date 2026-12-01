@@ -128,7 +128,7 @@ namespace Sandals
     Integer          m_ng{0};    /**< Number of path constraints. */
     VectorX          m_guess;    /**< Initial guess of the NLP variables. */
 
-    bool                    m_scaling{false}; /**< Scale the NLP by the nominal magnitudes of the problem. */
+    bool                    m_scaling{true};  /**< Scale the NLP by the nominal magnitudes of the problem. */
     bool                    m_sparsity{false}; /**< Use the structural patterns of the problem (otherwise dense blocks). */
     bool                    m_stage_path{false}; /**< Impose the path constraints also at the stage points. */
     using MatrixXb = Eigen::Matrix<bool, Eigen::Dynamic, Eigen::Dynamic>;
@@ -206,8 +206,8 @@ namespace Sandals
 
     /**
     * Enable (or disable) the scaling of the NLP by the nominal magnitudes of the problem (see
-    * Sandals::OptimalControlProblem::nominal()). It is off by default, so that the transcription of a
-    * problem does not change with its nominal magnitudes unless asked.
+    * Sandals::OptimalControlProblem::nominal()). It is on by default, as in Sandals::MultipleShooting;
+    * a problem without nominal magnitudes is not scaled.
     * \param[in] t_enable Whether the NLP is scaled.
     */
     void enable_scaling(bool const t_enable = true) {this->m_scaling = t_enable;}
@@ -254,12 +254,13 @@ namespace Sandals
     }
 
     /**
-    * Scaling factors of the variables and of the constraints (the solver works on the scaled ones),
-    * as in Sandals::MultipleShooting: the states, the stage variables (increments of the states) and
-    * the controls by the inverse of their nominal magnitudes; the stage equations (residuals of the
-    * states derivatives) and the continuity conditions (differences of states) as the states. The
-    * multipliers of the projections, the invariants, the boundary conditions and the path constraints
-    * are not scaled.
+    * Structural scaling factors of the variables and of the constraints (the solver works on the
+    * scaled ones), as in Sandals::MultipleShooting: the states, the stage variables (increments of the
+    * states) and the controls by the inverse of their nominal magnitudes; the stage equations
+    * (residuals of the states derivatives) and the continuity conditions (differences of states) as
+    * the states. The multipliers of the projections, the invariants, the boundary conditions and the
+    * path constraints are not scaled here. The solver interface then scales down every row whose
+    * gradient is large (see Sandals::nlp_scaling()).
     * \param[out] z_scale The variables scaling factors.
     * \param[out] c_scale The constraints scaling factors.
     */
@@ -382,7 +383,8 @@ namespace Sandals
 
     /**
     * Set the initial guess from states and controls functions of time. The stage variables are
-    * initialized with the states increment over each interval.
+    * initialized with the states increment over each interval (so the stage values interpolate the
+    * nodes linearly).
     * \param[in] x_guess The states guess \f$ \mathbf{x}(t) \f$.
     * \param[in] u_guess The controls guess \f$ \mathbf{u}(t) \f$ (sampled at the intervals midpoints).
     */

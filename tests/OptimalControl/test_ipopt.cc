@@ -49,6 +49,21 @@ std::unique_ptr<Collocation<Real, S, 2, 1>> rest_to_rest(Integer const n, Real &
   return nlp;
 }
 
+TEST(Ipopt, WarmStartFromAPreviousSolve) {
+  // Restarting from an optimal solution and its multipliers, IPOPT stays there in a few iterations
+  auto ocp = std::make_shared<DoubleIntegratorOCP>(Vector2(0.0, 0.0), Vector2(1.0, 0.0));
+  Collocation<Real, 3, 2, 1> nlp(ocp, RadauIIA5Tableau<Real>(), 20);
+  nlp.guess([] (Real t) {return Vector2(t, 1.0);}, [] (Real) {return Vector1(0.0);});
+  IpoptResult const cold{ipopt_solve(nlp, quiet_options())};
+  ASSERT_TRUE(cold.optimal());
+  EXPECT_EQ(cold.lambda.size(), nlp.constraints_number());
+  IpoptResult const warm{ipopt_solve(nlp, quiet_options(), &cold)};
+  ASSERT_TRUE(warm.optimal());
+  EXPECT_NEAR(warm.objective, cold.objective, 1.0e-10);
+  EXPECT_LE(warm.iterations(), 2);
+  EXPECT_LT(warm.iterations(), cold.iterations());
+}
+
 TEST(Ipopt, DoubleIntegratorRestToRest) {
   Real J20, J10, J40, J40_gl;
   auto nlp{rest_to_rest<RadauIIA5Tableau<Real>>(20, J20)};
