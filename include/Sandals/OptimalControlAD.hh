@@ -160,6 +160,19 @@ namespace Sandals
       else {return this->tapes().invariants.jacobian_pattern().leftCols(N);}
     }
 
+    MatrixXb boundary_jacobian_pattern() const override
+    {
+      if constexpr (NB == 0) {return MatrixXb(0, 2*N);}
+      else {return this->tapes().boundary.jacobian_pattern().leftCols(2*N);}
+    }
+
+    MatrixXb boundary_hessian_pattern() const override
+    {
+      MatrixXb H{this->tapes().terminal_cost.hessian_pattern().topLeftCorner(2*N, 2*N)};
+      if constexpr (NB > 0) {H = H.array() || this->tapes().boundary.hessian_pattern().topLeftCorner(2*N, 2*N).array();}
+      return H;
+    }
+
     MatrixXb invariants_hessian_pattern() const override
     {
       if constexpr (M == 0) {return MatrixXb::Constant(N, N, false);}

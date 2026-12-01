@@ -422,6 +422,12 @@ namespace Sandals
     /** \return The structural pattern of the second (and contracted third) derivatives of the invariants in \f$ \mathbf{x} \f$. */
     virtual MatrixXb invariants_hessian_pattern() const {return MatrixXb::Constant(N, N, true);}
 
+    /** \return The structural pattern of the Jacobian of the boundary conditions in \f$ (\mathbf{x}_0, \mathbf{x}_f) \f$ (\f$ N_b \times 2N \f$). */
+    virtual MatrixXb boundary_jacobian_pattern() const {return MatrixXb::Constant(this->boundary_conditions_number(), 2*N, true);}
+
+    /** \return The structural pattern of the Hessian of the Mayer term plus any weighted sum of the boundary conditions in \f$ (\mathbf{x}_0, \mathbf{x}_f) \f$. */
+    virtual MatrixXb boundary_hessian_pattern() const {return MatrixXb::Constant(2*N, 2*N, true);}
+
   }; // class OptimalControlProblem
 
 } // namespace Sandals

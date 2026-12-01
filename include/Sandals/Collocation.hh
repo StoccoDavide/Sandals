@@ -139,6 +139,8 @@ namespace Sandals
     std::array<MatrixXb, S> m_stage_path_pattern; /**< Pattern of the path constraints at each stage point (NG x D). */
     MatrixXb                m_inv_jpattern;     /**< Pattern of the invariants Jacobian (M x N). */
     MatrixXb                m_cont_pattern;     /**< Pattern of the projected continuity block on x_{k+1} (N x N). */
+    MatrixXb                m_bound_jpattern;   /**< Pattern of the boundary conditions Jacobian (NB x 2N). */
+    MatrixXb                m_bound_hpattern;   /**< Pattern of the Mayer and boundary Hessian (2N x 2N). */
     std::vector<Integer>    m_jac_rows;  /**< Jacobian sparsity rows. */
     std::vector<Integer>    m_jac_cols;  /**< Jacobian sparsity columns. */
     std::vector<Integer>    m_hess_rows; /**< Hessian (lower triangle) sparsity rows. */
@@ -974,13 +976,13 @@ namespace Sandals
         }
       }
 
-      // Boundary conditions (dense blocks on x_0 and x_n)
+      // Boundary conditions (blocks on x_0 and x_n, within the pattern of the problem)
       if (this->m_nb > 0) {
         MatrixX Jb(MatrixX::Zero(this->m_nb, 2*N));
         if constexpr (Values) {Jb = this->m_problem->boundary_conditions_jacobian(this->x(*z, 0), this->x(*z, this->m_n));}
         for (Integer r{0}; r < this->m_nb; ++r) {
-          for (Integer c{0}; c < N; ++c) {push(this->boundary_row() + r, this->x_index(0) + c, Jb(r, c));}
-          for (Integer c{0}; c < N; ++c) {push(this->boundary_row() + r, this->x_index(this->m_n) + c, Jb(r, N + c));}
+          for (Integer c{0}; c < N; ++c) {if (this->m_bound_jpattern(r, c)) {push(this->boundary_row() + r, this->x_index(0) + c, Jb(r, c));}}
+          for (Integer c{0}; c < N; ++c) {if (this->m_bound_jpattern(r, N + c)) {push(this->boundary_row() + r, this->x_index(this->m_n) + c, Jb(r, N + c));}}
         }
       }
 
@@ -1043,6 +1045,8 @@ namespace Sandals
         for (Integer i{0}; i < S; ++i) {this->m_stage_path_pattern[i] = MatrixXb::Constant(this->m_ng, D, true);}
         this->m_inv_jpattern = MatrixXb::Constant(M, N, true);
         this->m_cont_pattern = MatrixXb::Constant(N, N, true);
+        this->m_bound_jpattern = MatrixXb::Constant(this->m_nb, 2*N, true);
+        this->m_bound_hpattern = MatrixXb::Constant(2*N, 2*N, true);
         return;
       }
       using MatrixXd = Eigen::Matrix<Real, Eigen::Dynamic, Eigen::Dynamic>;
@@ -1061,6 +1065,8 @@ namespace Sandals
       }
       this->m_path_jpattern = this->m_problem->path_jacobian_pattern();
       this->m_path_hpattern = this->m_problem->path_hessian_pattern();
+      this->m_bound_jpattern = this->m_problem->boundary_jacobian_pattern();
+      this->m_bound_hpattern = this->m_problem->boundary_hessian_pattern();
       if (this->m_ng > 0) {
         MatrixXd R(MatrixXd::Zero(N+U, D));
         R.block(0, 0, N, N).setIdentity();
@@ -1138,7 +1144,7 @@ namespace Sandals
       if constexpr (M > 0) {
         for (Integer k{0}; k < this->m_n; ++k) {this->add_hessian_block(this->projection_indices(k));}
       }
-      this->add_hessian_block(this->boundary_indices());
+      this->add_hessian_block(this->boundary_indices(), &this->m_bound_hpattern);
     }
 
     /** Accumulate the lower triangle of a dense symmetric block over the given indices. */
