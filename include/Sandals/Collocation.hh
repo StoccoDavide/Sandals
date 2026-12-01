@@ -13,6 +13,8 @@
 #ifndef SANDALS_COLLOCATION_HH
 #define SANDALS_COLLOCATION_HH
 
+#include <Eigen/Sparse>
+
 #include <Sandals.hh>
 #include <Sandals/Tableau.hh>
 #include <Sandals/RungeKutta.hh>
@@ -128,7 +130,7 @@ namespace Sandals
     Integer          m_ng{0};    /**< Number of path constraints. */
     VectorX          m_guess;    /**< Initial guess of the NLP variables. */
 
-    bool                    m_scaling{true};  /**< Scale the NLP by the nominal magnitudes of the problem. */
+    bool                    m_scaling{false}; /**< Scale the NLP by the nominal magnitudes of the problem. */
     bool                    m_sparsity{false}; /**< Use the structural patterns of the problem (otherwise dense blocks). */
     bool                    m_stage_path{false}; /**< Impose the path constraints also at the stage points. */
     using MatrixXb = Eigen::Matrix<bool, Eigen::Dynamic, Eigen::Dynamic>;
@@ -146,6 +148,10 @@ namespace Sandals
     std::vector<Integer>    m_hess_rows; /**< Hessian (lower triangle) sparsity rows. */
     std::vector<Integer>    m_hess_cols; /**< Hessian (lower triangle) sparsity columns. */
     std::map<Index, Integer> m_hess_map; /**< Hessian (row, column) to nonzero index map. */
+
+    /** Entry of the Hessian block of an interval: its local (row, column) and its offset in the block. */
+    struct IntervalEntry {Integer row; Integer col; Integer offset;};
+    std::vector<IntervalEntry> m_interval_entries; /**< Lower-triangle entries of the Hessian block of an interval. */
 
   public:
     /**
@@ -208,8 +214,9 @@ namespace Sandals
 
     /**
     * Enable (or disable) the scaling of the NLP by the nominal magnitudes of the problem (see
-    * Sandals::OptimalControlProblem::nominal()). It is on by default, as in Sandals::MultipleShooting;
-    * a problem without nominal magnitudes is not scaled.
+    * Sandals::OptimalControlProblem::nominal()). It is off by default, so that the transcription of a
+    * problem does not change with its nominal magnitudes unless asked; a problem without nominal
+    * magnitudes is not scaled.
     * \param[in] t_enable Whether the NLP is scaled.
     */
     void enable_scaling(bool const t_enable = true) {this->m_scaling = t_enable;}
@@ -705,11 +712,13 @@ namespace Sandals
     {
       VectorX values(VectorX::Zero(this->hessian_nnz()));
 
-      // Dense block of each interval (variables x_k, K_k, u_k)
-      std::vector<Integer> interval_indices(D);
+      // Block of each interval (variables x_k, K_k, u_k): the blocks are disjoint and stored one after
+      // the other, with the same entries (see build_hessian_structure())
+      Integer const block_nnz{static_cast<Integer>(this->m_interval_entries.size())};
       for (Integer k{0}; k < this->m_n; ++k) {
-        for (Integer a{0}; a < D; ++a) {interval_indices[a] = this->x_index(k) + a;}
-        this->accumulate(interval_indices, this->interval_hessian(z, k, sigma, lambda), values);
+        MatrixD const H{this->interval_hessian(z, k, sigma, lambda)};
+        Integer const base{k*block_nnz};
+        for (IntervalEntry const & e : this->m_interval_entries) {values(base + e.offset) += H(e.row, e.col);}
       }
 
       // Path constraints at the last node (variables x_n, u_{n-1})
@@ -764,6 +773,7 @@ namespace Sandals
     using MatrixPL = Eigen::Matrix<Real, N+U, D>;       /**< Map from interval variables to (x, u) arguments. */
     using MatrixD  = Eigen::Matrix<Real, D, D>;         /**< Hessian in the interval variables. */
     using MatrixB  = Eigen::Matrix<Real, 2*N, 2*N>;     /**< Hessian in the boundary states (x_0, x_n). */
+    using SparseMap = Eigen::SparseMatrix<Real>;         /**< Sparse linear map (from the interval variables to the arguments of a point). */
 
     /**
     * Linear map from the interval variables \f$ (\mathbf{x}_k, \mathbf{K}_k, \mathbf{u}_k) \f$ to the
@@ -835,17 +845,19 @@ namespace Sandals
         VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
         VectorF const x_dot_i{K_k.col(i)/h_k};
         MatrixPW const P{this->stage_map(i, h_k)};
+        SparseMap const P_sparse{P.sparseView()}; // the maps are mostly zero: sparse products
 
         // Stage equations: chain rule through the linear map P
         VectorF const lambda_i{lambda.template segment<N>(this->stage_row(k, i))};
-        H.noalias() += P.transpose() * this->stage_hessian(x_i, x_dot_i, u_k, t_i, lambda_i) * P;
+        H += P_sparse.transpose() * MatrixX(this->stage_hessian(x_i, x_dot_i, u_k, t_i, lambda_i) * P_sparse);
 
         // Lagrange term with quadrature weight h_k b_i (arguments x and u only)
         if (sigma != Real(0.0)) {
           MatrixPL Q;
           Q << P.template topRows<N>(), P.template bottomRows<U>();
+          SparseMap const Q_sparse{Q.sparseView()};
           Real const weight{sigma * h_k * this->m_tableau.b(i)};
-          H.noalias() += weight * Q.transpose() * this->m_problem->lagrange_hessian(x_i, u_k, t_i) * Q;
+          H += Q_sparse.transpose() * MatrixX(weight * this->m_problem->lagrange_hessian(x_i, u_k, t_i) * Q_sparse);
         }
       }
 
@@ -854,14 +866,15 @@ namespace Sandals
         MatrixPL R(MatrixPL::Zero());
         R.template block<N, N>(0, 0).setIdentity();
         R.template block<U, U>(N, N + N*S).setIdentity();
+        SparseMap const R_sparse{R.sparseView()};
         VectorX const lambda_g{lambda.segment(this->path_row(k), this->m_ng)};
-        H.noalias() += R.transpose() * this->m_problem->path_constraints_hessian(x_k, u_k, t_k, lambda_g) * R;
+        H += R_sparse.transpose() * MatrixX(this->m_problem->path_constraints_hessian(x_k, u_k, t_k, lambda_g) * R_sparse);
         if (this->m_stage_path) {
           for (Integer i{0}; i < S; ++i) {
-            MatrixPL const Q{this->stage_path_map(i)};
+            SparseMap const Q_sparse{this->stage_path_map(i).sparseView()};
             VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
             VectorX const lambda_gi{lambda.segment(this->stage_path_row(k, i), this->m_ng)};
-            H.noalias() += Q.transpose() * this->m_problem->path_constraints_hessian(x_i, u_k, t_k + this->m_tableau.c(i)*h_k, lambda_gi) * Q;
+            H += Q_sparse.transpose() * MatrixX(this->m_problem->path_constraints_hessian(x_i, u_k, t_k + this->m_tableau.c(i)*h_k, lambda_gi) * Q_sparse);
           }
         }
       }
@@ -1139,6 +1152,15 @@ namespace Sandals
       for (Integer k{0}; k < this->m_n; ++k) {
         for (Integer a{0}; a < D; ++a) {idx[a] = this->x_index(k) + a;}
         this->add_hessian_block(idx, &this->m_interval_pattern);
+      }
+      // The interval blocks come first, one after the other, with the same local entries: record them
+      // once (from the first block), so that the assembly needs no search
+      this->m_interval_entries.clear();
+      Integer const block_nnz{this->m_n > 0 ? static_cast<Integer>(this->m_hess_rows.size())/this->m_n : 0};
+      SANDALS_ASSERT(block_nnz*this->m_n == static_cast<Integer>(this->m_hess_rows.size()),
+        "Sandals::Collocation::build_hessian_structure(): the interval blocks are not uniform.");
+      for (Integer e{0}; e < block_nnz; ++e) {
+        this->m_interval_entries.push_back({this->m_hess_rows[e] - this->x_index(0), this->m_hess_cols[e] - this->x_index(0), e});
       }
       if (this->m_ng > 0) {this->add_hessian_block(this->path_indices(this->m_n), &this->m_path_hpattern);}
       if constexpr (M > 0) {
