@@ -84,7 +84,8 @@ void check_transcription(std::shared_ptr<Problem> problem, Tableau<Real, S> cons
   Integer const nodes{intervals*(N + U) + N};
   EXPECT_EQ(nz, M > 0 ? nodes + N + (intervals + 1)*M : nodes);
   EXPECT_EQ(nc, intervals*N + (M > 0 ? N + (intervals + 1)*M : 0) + ocp->boundary_conditions_number() +
-    (intervals + 1)*ocp->path_constraints_number());
+    (intervals + 1)*(ocp->path_constraints_number() + ocp->state_constraints_number()));
+  EXPECT_EQ(nlp.state_constraints_number(), ocp->state_constraints_number());
 
   // Patterns: in range, without duplicates, lower triangle for the Hessian
   std::set<std::pair<Integer, Integer>> jacobian_pattern, hessian_pattern;
@@ -143,6 +144,39 @@ void check_transcription(std::shared_ptr<Problem> problem, Tableau<Real, S> cons
   EXPECT_LT(c0.head(nlp.boundary_row()).template lpNorm<Eigen::Infinity>(), 1.0e-11);
 }
 
+// A problem with two nonlinear pure state constraints on its first two states, q = [x_0^2 + sin(t)
+// x_1; x_0 x_1] in [-1, 1/2], imposed at the shooting nodes.
+template <typename Base>
+class WithStateConstraints : public Base
+{
+public:
+  using typename Base::VectorF;
+  using typename Base::MatrixF;
+  using typename Base::VectorX;
+  using typename Base::MatrixX;
+  using Base::Base;
+
+  Integer state_constraints_number() const override {return 2;}
+  VectorX state_constraints(VectorF const & x, Real const t) const override
+  {return VectorX{{x(0)*x(0) + std::sin(t)*x(1), x(0)*x(1)}};}
+  VectorX state_constraints_lower() const override {return VectorX::Constant(2, -1.0);}
+  VectorX state_constraints_upper() const override {return VectorX::Constant(2, 0.5);}
+  MatrixX state_constraints_jacobian(VectorF const & x, Real const t) const override
+  {
+    MatrixX J(MatrixX::Zero(2, x.size()));
+    J(0, 0) = 2.0*x(0); J(0, 1) = std::sin(t);
+    J(1, 0) = x(1);     J(1, 1) = x(0);
+    return J;
+  }
+  MatrixF state_constraints_hessian(VectorF const &, Real const, VectorX const & l) const override
+  {
+    MatrixF H(MatrixF::Zero());
+    H(0, 0) = 2.0*l(0);
+    H(0, 1) = H(1, 0) = l(1);
+    return H;
+  }
+};
+
 /*\
  |  Problems without invariants
 \*/
@@ -154,6 +188,35 @@ TEST(MultipleShooting, VanDerPolDerivatives) {
   check_transcription<3, 2, 1, 0>(ocp, RadauIIA5Tableau<Real>(), 3, 3, 0.0, x0, 1.0e-6);
   check_transcription<4, 2, 1, 0>(ocp, RK4Tableau<Real>(), 4, 2, 0.0, x0, 1.0e-6);
   check_transcription<3, 2, 1, 0>(ocp, SSPIRK33Tableau<Real>(), 3, 2, 0.0, x0, 1.0e-6);
+}
+
+TEST(MultipleShooting, StateConstraintsDerivatives) {
+  // Pure state constraints at the nodes: rows, bounds, Jacobian and Hessian blocks on x_k
+  auto ocp = std::make_shared<WithStateConstraints<VanDerPolOCP>>(1.0);
+  VectorX const x0{Eigen::Vector<Real, 2>(1.0, 0.0)};
+  check_transcription<3, 2, 1, 0>(ocp, RadauIIA5Tableau<Real>(), 3, 2, 0.0, x0, 1.0e-6);
+  check_transcription<4, 2, 1, 0>(ocp, RK4Tableau<Real>(), 4, 1, 0.0, x0, 1.0e-6);
+
+  // The rows of q follow the path constraints, with the bounds of the problem
+  MultipleShooting<Real, 3, 2, 1, 0> nlp(ocp, RadauIIA5Tableau<Real>(), 3, 2);
+  EXPECT_EQ(nlp.state_row(0), nlp.path_row(4));
+  EXPECT_EQ(nlp.constraints_number(), nlp.state_row(4));
+  VectorX z_l, z_u, c_l, c_u;
+  nlp.bounds(z_l, z_u, c_l, c_u);
+  EXPECT_EQ(c_l.tail(8), VectorX::Constant(8, -1.0));
+  EXPECT_EQ(c_u.tail(8), VectorX::Constant(8, 0.5));
+  VectorX const z{0.5*VectorX::Random(nlp.variables_number())};
+  VectorX const c{nlp.constraints(z)};
+  for (Integer k{0}; k <= 3; ++k) {
+    EXPECT_EQ(c.segment(nlp.state_row(k), 2), ocp->state_constraints(nlp.x(z, k), nlp.t_mesh()(k))) << "node " << k;
+  }
+
+  // With the invariants (and the incoming state X_0, on which the boundary conditions act)
+  PendulumParameters const p;
+  for (Real epsilon : {0.0, 1.0e-3}) {
+    check_transcription<3, 5, 1, 2>(std::make_shared<WithStateConstraints<PendulumSwingUpOCP<PendulumIndex1<2>>>>(2.0),
+      RadauIIA5Tableau<Real>(), 3, 2, epsilon, p.hanging_at_rest<5>(), 1.0e-6);
+  }
 }
 
 TEST(MultipleShooting, Index1DAEDerivatives) {

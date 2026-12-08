@@ -69,8 +69,17 @@ namespace Sandals
   *   \mathbf{X}_0, \boldsymbol{\mu}_0, \dots, \boldsymbol{\mu}_m] \f$ (the last ones only if \f$ M > 0 \f$);
   * - constraints: continuity at the nodes \f$ 1, \dots, m \f$, continuity at the node \f$ 0 \f$ (if
   *   \f$ M > 0 \f$), invariants at the nodes \f$ 0, \dots, m \f$, boundary conditions on \f$
-  *   (\mathbf{X}_0, \mathbf{x}_m) \f$, and path constraints at the nodes (at the last node with the
-  *   controls of the last interval).
+  *   (\mathbf{X}_0, \mathbf{x}_m) \f$, path constraints at the nodes (at the last node with the
+  *   controls of the last interval), and pure state constraints \f$ \mathbf{q}(\mathbf{x}_k, t_k) \f$
+  *   at the nodes \f$ 0, \dots, m \f$.
+  *
+  * <b>Pure state constraints.</b> As in Sandals::Collocation, the constraints \f$ \mathbf{q}(\mathbf{x},
+  * t) \f$ of the problem (see Sandals::OptimalControlProblem::state_constraints()) are imposed at the
+  * nodes, the only points where the states are variables: they depend on \f$ \mathbf{x}_k \f$ alone,
+  * so they add one dense \f$ n_q \times N \f$ block to the Jacobian and their Hessian falls in the
+  * \f$ \mathbf{x}_k \f$ block, already in the pattern. Between the nodes they are not enforced (a
+  * finer shooting mesh enforces them more densely). Their multipliers are the masses of the measure
+  * at the nodes, read as they are (see Sandals::Collocation::Multipliers).
   *
   * \note DAEs: the node values of the algebraic states only shift the stage variables of stiffly
   * accurate methods, so their initial value must be fixed by the boundary conditions.
@@ -108,6 +117,7 @@ namespace Sandals
     Integer               m_m{0};      /**< Number of intervals. */
     Integer               m_nb{0};     /**< Number of boundary conditions. */
     Integer               m_ng{0};     /**< Number of path constraints. */
+    Integer               m_nq{0};     /**< Number of pure state constraints. */
     Real                  m_epsilon;   /**< Weight of the invariants in the node least squares. */
     mutable std::vector<Interval> m_intervals; /**< Shooting intervals (with their cached integration). */
     VectorX               m_guess;     /**< Starting point. */
@@ -139,6 +149,7 @@ namespace Sandals
       #undef CMD
       this->m_nb = t_problem->boundary_conditions_number();
       this->m_ng = t_problem->path_constraints_number();
+      this->m_nq = t_problem->state_constraints_number();
       for (Integer k{0}; k < this->m_m; ++k) {
         this->m_intervals.emplace_back(*t_problem, t_tableau, t_t_mesh(k), t_t_mesh(k+1), t_substeps[k]);
       }
@@ -182,7 +193,10 @@ namespace Sandals
     }
 
     /** \return The number of NLP constraints. */
-    Integer constraints_number() const {return this->path_row(this->m_m + 1);}
+    Integer constraints_number() const {return this->state_row(this->m_m + 1);}
+
+    /** \return The number of pure state constraints \f$ n_q \f$, imposed at each node. */
+    Integer state_constraints_number() const {return this->m_nq;}
 
     /** \param[in] k Node index. \return The index of \f$ \mathbf{x}_k \f$. */
     Integer x_index(Integer const k) const {return k*P;}
@@ -208,6 +222,13 @@ namespace Sandals
     /** \param[in] k Node index. \return The first path constraints row of the node. */
     Integer path_row(Integer const k) const {return this->boundary_row() + this->m_nb + k*this->m_ng;}
 
+    /**
+    * \param[in] k Node index (\f$ 0 \leq k \leq m \f$).
+    * \return The first row of the pure state constraints \f$ \mathbf{q}(\mathbf{x}_k, t_k) \f$ of the
+    * node (they follow the path constraints).
+    */
+    Integer state_row(Integer const k) const {return this->path_row(this->m_m + 1) + k*this->m_nq;}
+
     /** \return The index of the states on which the initial boundary conditions act. */
     Integer boundary_start_index() const {return M > 0 ? this->X0_index() : this->x_index(0);}
 
@@ -221,7 +242,8 @@ namespace Sandals
     * Scaling factors of the variables and of the constraints (the solver works on the scaled ones):
     * the states and the controls by the inverse of their nominal magnitudes, and the continuity (and
     * node least squares) rows, which are differences of states, as the states. The multipliers of the
-    * node least squares, the invariants, the boundary conditions and the path constraints are not scaled.
+    * node least squares, the invariants, the boundary conditions, the path constraints and the pure
+    * state constraints are not scaled.
     * \param[out] z_scale The variables scaling factors.
     * \param[out] c_scale The constraints scaling factors.
     */
@@ -351,6 +373,10 @@ namespace Sandals
         c_lower.segment(this->path_row(k), this->m_ng) = this->m_problem->path_constraints_lower();
         c_upper.segment(this->path_row(k), this->m_ng) = this->m_problem->path_constraints_upper();
       }
+      for (Integer k{0}; k <= this->m_m && this->m_nq > 0; ++k) {
+        c_lower.segment(this->state_row(k), this->m_nq) = this->m_problem->state_constraints_lower();
+        c_upper.segment(this->state_row(k), this->m_nq) = this->m_problem->state_constraints_upper();
+      }
     }
 
     /** \param[in] z NLP variables. \return The objective: Mayer term plus the integrated running cost. */
@@ -393,6 +419,9 @@ namespace Sandals
       }
       for (Integer k{0}; k <= this->m_m && this->m_ng > 0; ++k) {
         c.segment(this->path_row(k), this->m_ng) = this->m_problem->path_constraints(this->x(z, k), this->u(z, this->path_interval(k)), this->m_t_mesh(k));
+      }
+      for (Integer k{0}; k <= this->m_m && this->m_nq > 0; ++k) {
+        c.segment(this->state_row(k), this->m_nq) = this->m_problem->state_constraints(this->x(z, k), this->m_t_mesh(k));
       }
       return c;
     }
@@ -464,6 +493,13 @@ namespace Sandals
         VectorX const lambda_g{lambda.segment(this->path_row(k), this->m_ng)};
         this->accumulate(this->path_indices(k), this->m_problem->path_constraints_hessian(
           this->x(z, k), this->u(z, this->path_interval(k)), this->m_t_mesh(k), lambda_g), values);
+      }
+
+      // Pure state constraints at the nodes (in the states block of the node)
+      for (Integer k{0}; k <= this->m_m && this->m_nq > 0; ++k) {
+        VectorX const lambda_q{lambda.segment(this->state_row(k), this->m_nq)};
+        this->accumulate(this->range(this->x_index(k), N),
+          this->m_problem->state_constraints_hessian(this->x(z, k), this->m_t_mesh(k), lambda_q), values);
       }
       return values;
     }
@@ -639,6 +675,12 @@ namespace Sandals
         push_block(this->path_row(k), this->path_indices(k), value([&] {return this->m_problem->path_constraints_jacobian(
           this->x(*z, k), this->u(*z, this->path_interval(k)), this->m_t_mesh(k));}, this->m_ng, N+U));
       }
+
+      // Pure state constraints at the nodes, on x_k only
+      for (Integer k{0}; k <= this->m_m && this->m_nq > 0; ++k) {
+        push_block(this->state_row(k), this->range(this->x_index(k), N), value([&] {
+          return this->m_problem->state_constraints_jacobian(this->x(*z, k), this->m_t_mesh(k));}, this->m_nq, N));
+      }
     }
 
     /** Derivatives of x_k + Jh(x_k)^T mu_k with respect to x_k and mu_k (continuity rows of the node k). */
@@ -684,6 +726,9 @@ namespace Sandals
       this->add_hessian_block(this->pair_indices(this->x_index(0)));
       if (this->m_nb > 0) {this->add_hessian_block(this->pair_indices(this->boundary_start_index()));}
       for (Integer k{0}; k <= this->m_m && this->m_ng > 0; ++k) {this->add_hessian_block(this->path_indices(k));}
+      // The states block of every node (already there through the intervals and the Mayer term, kept
+      // explicit so the pattern does not depend on them)
+      for (Integer k{0}; k <= this->m_m && this->m_nq > 0; ++k) {this->add_hessian_block(this->range(this->x_index(k), N));}
     }
 
     /** Accumulate the lower triangle of a dense symmetric block over the given indices. */

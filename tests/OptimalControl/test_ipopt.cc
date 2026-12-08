@@ -504,6 +504,131 @@ TEST(Ipopt, PureStateConstraintMultipliers) {
   EXPECT_LT((m_scaled.dynamics - m.dynamics).lpNorm<Eigen::Infinity>(), 1.0e-6);
 }
 
+TEST(Ipopt, StateBoundMultipliers) {
+  // The same problem with y1 <= 1/9 given as a bound on the states, imposed by IPOPT as a bound of
+  // the variables x_k: the NLP is the same, and the bound multipliers beta_k = z_U - z_L are the
+  // masses of the q version (18 at the junction nodes 20 and 40), with the same sign (positive at an
+  // upper bound, negative at a lower one) and the same jump of the costate.
+  Integer const n{60}, j_1{20}, j_2{40};
+  Real const inf{std::numeric_limits<Real>::infinity()}, L{BrysonDenhamOCP::L};
+  RadauIIA5Tableau<Real> const tableau;
+  auto const solve = [&tableau, n] (std::shared_ptr<DoubleIntegratorOCP> const & ocp, Real const sign, bool const scaling) {
+    auto nlp{std::make_unique<Collocation<Real, 3, 2, 1>>(ocp, tableau, n)};
+    nlp->enable_scaling(scaling);
+    nlp->guess([sign] (Real t) {return Vector2(0.0, sign*(1.0 - 2.0*t));}, [sign] (Real) {return Vector1(-2.0*sign);});
+    IpoptResult const result{ipopt_solve(*nlp, quiet_options())};
+    EXPECT_TRUE(result.optimal());
+    return std::make_pair(std::move(nlp), result);
+  };
+
+  // Reference: the bound as a pure state constraint q
+  auto const [nlp_q, result_q] = solve(std::make_shared<BrysonDenhamOCP>(), 1.0, false);
+  ASSERT_TRUE(result_q.optimal());
+  auto const m_q{nlp_q->multipliers(result_q)};
+
+  // The bound on the states
+  auto const ocp{std::make_shared<DoubleIntegratorOCP>(Vector2(0.0, 1.0), Vector2(0.0, -1.0))};
+  ocp->x_bounds(Vector2(-inf, -inf), Vector2(L, inf));
+  auto const [nlp, result] = solve(ocp, 1.0, false);
+  ASSERT_TRUE(result.optimal());
+  EXPECT_EQ(nlp->state_constraints_number(), 0);
+  EXPECT_NEAR(result.objective, result_q.objective, 1.0e-9);
+  VectorX const & z{nlp->guess()};
+  auto const m{nlp->multipliers(result)};
+  EXPECT_EQ(m.state.rows(), 0);
+  ASSERT_EQ(m.bounds.cols(), n + 1);
+
+  // The masses: those of q, at the junction nodes only, and none on the unbounded y2
+  Eigen::RowVectorXd const beta{m.bounds.row(0)};
+  EXPECT_LT((beta - m_q.state.row(0)).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  EXPECT_NEAR(beta(j_1), 18.0, 3.0e-2);
+  EXPECT_NEAR(beta(j_2), 18.0, 3.0e-2);
+  EXPECT_LT(beta.sum() - beta(j_1) - beta(j_2), 1.0e-6);
+  EXPECT_TRUE((beta.array() >= -1.0e-12).all());
+  EXPECT_LT(m.bounds.row(1).lpNorm<Eigen::Infinity>(), 1.0e-12);
+
+  // The costate and its right limits are those of the q version; p1 jumps by the mass at the node
+  // (exactly, p1' = 0), and the right limit at a junction is the left limit at the next node
+  EXPECT_LT((m.costate - m_q.costate).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  EXPECT_LT((m.costate_right - m_q.costate_right).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  EXPECT_LT((m.dynamics - m_q.dynamics).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  for (Integer const j : {j_1, j_2}) {
+    EXPECT_NEAR(m.costate(0, j) - m.costate(0, j + 1), 18.0, 3.0e-2);
+    EXPECT_NEAR(m.costate(0, j) - beta(j) - m.costate(0, j + 1), 0.0, 1.0e-6);
+    EXPECT_NEAR(m.costate_right(0, j), m.costate(0, j + 1), 1.0e-6);
+  }
+
+  // The overloads: the bound multipliers given explicitly, the costate right limits without them
+  // (which then miss the masses of the bounds), and the masses without the variables
+  auto const m_explicit{nlp->multipliers(z, result.lambda, result.z_lower, result.z_upper)};
+  EXPECT_EQ((m_explicit.bounds - m.bounds).lpNorm<Eigen::Infinity>(), 0.0);
+  EXPECT_EQ((m_explicit.costate_right - m.costate_right).lpNorm<Eigen::Infinity>(), 0.0);
+  auto const m_no_bounds{nlp->multipliers(z, result.lambda)};
+  EXPECT_TRUE(m_no_bounds.bounds.hasNaN());
+  EXPECT_LT((m_no_bounds.costate_right - m.bounds - m.costate_right).lpNorm<Eigen::Infinity>(), 1.0e-12);
+  auto const m_lambda{nlp->multipliers(result.lambda, result.z_lower, result.z_upper)};
+  EXPECT_EQ((m_lambda.bounds - m.bounds).lpNorm<Eigen::Infinity>(), 0.0);
+  EXPECT_TRUE(m_lambda.costate_right.hasNaN());
+
+  // Mirrored problem, y1 >= -1/9 as a lower bound: the masses change sign (beta = -z_L)
+  auto const mirror{std::make_shared<DoubleIntegratorOCP>(Vector2(0.0, -1.0), Vector2(0.0, 1.0))};
+  mirror->x_bounds(Vector2(-L, -inf), Vector2(inf, inf));
+  auto const [nlp_mirror, result_mirror] = solve(mirror, -1.0, false);
+  ASSERT_TRUE(result_mirror.optimal());
+  auto const m_mirror{nlp_mirror->multipliers(result_mirror)};
+  EXPECT_LT((m_mirror.bounds + m.bounds).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  EXPECT_LT((m_mirror.costate_right + m.costate_right).lpNorm<Eigen::Infinity>(), 1.0e-6);
+
+  // The bound multipliers returned by IPOPT are those of the unscaled problem too
+  auto const ocp_scaled{std::make_shared<DoubleIntegratorOCP>(Vector2(0.0, 1.0), Vector2(0.0, -1.0))};
+  ocp_scaled->x_bounds(Vector2(-inf, -inf), Vector2(L, inf));
+  ocp_scaled->nominal(Vector2(0.1, 1.0), Vector1(10.0));
+  auto const [nlp_scaled, result_scaled] = solve(ocp_scaled, 1.0, true);
+  ASSERT_TRUE(nlp_scaled->scaled());
+  auto const m_scaled{nlp_scaled->multipliers(result_scaled)};
+  EXPECT_LT((m_scaled.bounds - m.bounds).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  EXPECT_LT((m_scaled.costate_right - m.costate_right).lpNorm<Eigen::Infinity>(), 1.0e-6);
+}
+
+TEST(Ipopt, MultipleShootingStateConstraint) {
+  // The pure state constraint y1 <= 1/9 imposed at the shooting nodes. With linear dynamics, a
+  // constant running cost on each interval and one RadauIIA5 step per interval, the multiple shooting
+  // NLP is the collocation NLP with the stage equations solved inside the intervals: the same optimum,
+  // and the multipliers of q (the masses, 18 at the junction nodes 20 and 40) are the same.
+  Integer const n{60}, j_1{20}, j_2{40};
+  RadauIIA5Tableau<Real> const tableau;
+  auto const ocp{std::make_shared<BrysonDenhamOCP>()};
+  auto const x_guess = [] (Real t) {return Vector2(0.0, 1.0 - 2.0*t);};
+  auto const u_guess = [] (Real) {return Vector1(-2.0);};
+
+  Collocation<Real, 3, 2, 1> collocation(ocp, tableau, n);
+  collocation.guess(x_guess, u_guess);
+  IpoptResult const result_c{ipopt_solve(collocation, quiet_options())};
+  ASSERT_TRUE(result_c.optimal());
+
+  MultipleShooting<Real, 3, 2, 1> shooting(ocp, tableau, n, 1);
+  EXPECT_EQ(shooting.state_constraints_number(), 1);
+  shooting.guess(x_guess, u_guess);
+  IpoptResult const result_s{ipopt_solve(shooting, quiet_options())};
+  ASSERT_TRUE(result_s.optimal());
+  EXPECT_NEAR(result_s.objective, result_c.objective, 1.0e-9);
+
+  VectorX const & z_s{shooting.guess()};
+  VectorX const & z_c{collocation.guess()};
+  EXPECT_LT((shooting.x_mesh(z_s) - collocation.x_mesh(z_c)).lpNorm<Eigen::Infinity>(), 1.0e-8);
+  EXPECT_LT((shooting.u_mesh(z_s) - collocation.u_mesh(z_c)).lpNorm<Eigen::Infinity>(), 1.0e-7);
+  EXPECT_LE(shooting.x_mesh(z_s).row(0).maxCoeff(), BrysonDenhamOCP::L + 1.0e-8);
+
+  // The masses at the nodes, as they are
+  Eigen::RowVectorXd eta(n + 1);
+  for (Integer k{0}; k <= n; ++k) {eta(k) = result_s.lambda(shooting.state_row(k));}
+  auto const m_c{collocation.multipliers(result_c)};
+  EXPECT_LT((eta - m_c.state.row(0)).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  EXPECT_NEAR(eta(j_1), 18.0, 3.0e-2);
+  EXPECT_NEAR(eta(j_2), 18.0, 3.0e-2);
+  EXPECT_LT(eta.sum() - eta(j_1) - eta(j_2), 1.0e-6);
+}
+
 /*\
  |  Pure state constraint at the projected nodes: the masses and the projection on the invariants
 \*/

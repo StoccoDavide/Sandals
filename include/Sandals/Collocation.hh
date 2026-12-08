@@ -881,13 +881,13 @@ namespace Sandals
     *   the \f$ k \f$-th interval, which ends at \f$ t_{k+1} \f$. The stationarity of the Lagrangian in
     *   \f$ \mathbf{x}_{k+1} \f$ gives \f$ \boldsymbol{\nu}_{k+1} = \boldsymbol{\nu}_k -
     *   \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_{k+1} - \sum_i h b_i\nabla_{\mathbf{x}}H(t_{k+1,i})
-    *   \f$ (plus the path constraints at the node, if any): the jump of the masses at the node
+    *   \f$ (plus the bounds on the states and the path constraints at the node, if any): the jump of the masses at the node
     *   followed by a Runge-Kutta step of the adjoint equation. So \f$ \boldsymbol{\nu}_k \f$ is the
     *   costate before (left of) the masses at \f$ t_{k+1} \f$, and the costate after them is \f$
     *   \mathbf{p}(t_k^+) = \mathbf{p}(t_k^-) - \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_k -
-    *   \mathbf{Jg}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{g,k} \f$ (see Multipliers::costate_right). The
-    *   bounds on the states act as pure state constraints too, with masses \f$ \mathbf{z}_U -
-    *   \mathbf{z}_L \f$ (IPOPT's bound multipliers, not used here).
+    *   \mathbf{Jg}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{g,k} - \boldsymbol{\beta}_k \f$ (see
+    *   Multipliers::costate_right), with \f$ \boldsymbol{\beta}_k \f$ the masses of the bounds on the
+    *   states (below).
     * - \f$ \mathbf{p}(t_{k,i}) \approx -\boldsymbol{\mu}(t_{k,i}) \f$, minus the density of the
     *   dynamics: the stationarity in \f$ \mathbf{K}_{k,j} \f$ gives \f$ \boldsymbol{\mu}_{k,j} +
     *   \boldsymbol{\nu}_k = O(h_k) \f$ (exactly zero at the last stage of a stiffly accurate method,
@@ -912,9 +912,9 @@ namespace Sandals
     * normal component, and the stationarity in \f$ \mathbf{x}_{k+1} \f$ becomes
     * \f[
     *   \mathbf{p}(t_{k+1}^+) = (\mathbf{I} + \mathbf{S}_{k+1})\,\mathbf{p}(t_{k+1}^-) -
-    *   \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_{k+1} - \mathbf{Jg}_{\mathbf{x}}^\top
-    *   \boldsymbol{\lambda}_{g,k+1} - \mathbf{Jh}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{h,k}
-    *   \text{,} \qquad \mathbf{S}_{k+1} = \partial_{\mathbf{x}}^2(\boldsymbol{\mu}_k^\top\mathbf{h})
+    *   \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_{k+1} - \boldsymbol{\beta}_{k+1} -
+    *   \mathbf{Jg}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{g,k+1} -
+    *   \mathbf{Jh}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{h,k} \text{,} \qquad \mathbf{S}_{k+1} = \partial_{\mathbf{x}}^2(\boldsymbol{\mu}_k^\top\mathbf{h})
     *   (\mathbf{x}_{k+1}, t_{k+1}) \text{,}
     * \f]
     * with \f$ \boldsymbol{\lambda}_{h,k} \f$ the multipliers of the invariants rows and \f$
@@ -928,6 +928,29 @@ namespace Sandals
     * - \mathbf{S}_{k+1}\mathbf{p}(t_{k+1}^-)) \f$, which is \f$ O(h) \f$ away from the masses. The
     * right limits are returned by the overload of multipliers() with the variables.
     *
+    * <b>Bounds on the states.</b> The bounds \f$ \mathbf{x}_{\min} \leq \mathbf{x}_k \leq
+    * \mathbf{x}_{\max} \f$ (Sandals::OptimalControlProblem::x_lower() and x_upper()) are imposed at
+    * every node \f$ k = 0, \dots, n \f$ as bounds of the NLP variables, not as constraints: they are
+    * pure state constraints with \f$ \mathbf{Jq}_{\mathbf{x}} = \mathbf{I} \f$, and their multipliers
+    * are masses too. IPOPT returns them as the nonnegative \f$ \mathbf{z}_L \f$ and \f$ \mathbf{z}_U
+    * \f$ of the Lagrangian \f$ f + \boldsymbol{\lambda}^\top\mathbf{c} - \mathbf{z}_L^\top(\mathbf{z} -
+    * \mathbf{z}_{\min}) + \mathbf{z}_U^\top(\mathbf{z} - \mathbf{z}_{\max}) \f$, whose stationarity is
+    * \f$ \nabla f + \mathbf{Jc}^\top\boldsymbol{\lambda} - \mathbf{z}_L + \mathbf{z}_U = \mathbf{0} \f$.
+    * The bound terms are those of a constraint \f$ \mathbf{q}(\mathbf{x}_k) = \mathbf{x}_k \f$ with
+    * the multiplier \f$ \boldsymbol{\beta}_k = \mathbf{z}_{U,k} - \mathbf{z}_{L,k} \f$ in the
+    * convention of \f$ \boldsymbol{\lambda} \f$ (up to constants): positive at an active upper bound,
+    * negative at an active lower bound, as the multiplier \f$ \boldsymbol{\eta}_k \f$ of the same
+    * bound written as a \f$ \mathbf{q} \f$. So \f$ \boldsymbol{\beta}_k \f$ enters the stationarity
+    * in \f$ \mathbf{x}_k \f$, and the jump of the costate, exactly as \f$
+    * \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_k \f$ (see Multipliers::bounds and the overloads
+    * of multipliers() with the bound multipliers). The other variables with bounds are the controls
+    * \f$ \mathbf{u}_k \f$ (Sandals::OptimalControlProblem::u_lower() and u_upper()): a bound on the
+    * controls is a mixed constraint, whose multiplier is a density, and the one of the
+    * piecewise-constant \f$ \mathbf{u}_k \f$ is its integral over the interval; it does not enter the
+    * costate (the controls do not appear in the stationarity in the states) and is not returned. The
+    * stage variables \f$ \mathbf{K}_k \f$ and the projection variables \f$ \boldsymbol{\mu}_k \f$ have
+    * no bounds.
+    *
     * These approximations converge with the order of the discrete adjoint scheme, which for the
     * collocation methods (with \f$ \sum_i b_i a_{ij} = b_j(1 - c_j) \f$) is the order of the method
     * on the smooth arcs (Hager, 2000).
@@ -940,7 +963,8 @@ namespace Sandals
       MatrixX  path_nodes;  /**< Multipliers of the path constraints at the nodes, as they are, column \f$ k \f$ (\f$ n_g \times (n+1) \f$, zero for the rows not imposed there). */
       MatrixX  state;       /**< Masses of the pure state constraints at the nodes \f$ \boldsymbol{\eta}_k \f$, not divided by the step, column \f$ k \f$ (\f$ n_q \times (n+1) \f$). */
       MatrixX  invariants;  /**< Multipliers of the invariants rows \f$ \mathbf{h}(\mathbf{x}_{k+1}) = \mathbf{0} \f$ of the projection, as they are, column \f$ k \f$ (\f$ M \times n \f$). */
-      MatrixXN costate_right; /**< Costate at the nodes after the masses \f$ \mathbf{p}(t_k^+) \f$, from the stationarity in \f$ \mathbf{x}_k \f$, column \f$ k \f$ (\f$ N \times (n+1) \f$; NaN unless computed from the variables). */
+      MatrixXN costate_right; /**< Costate at the nodes after the masses \f$ \mathbf{p}(t_k^+) \f$, from the stationarity in \f$ \mathbf{x}_k \f$, column \f$ k \f$ (\f$ N \times (n+1) \f$; NaN unless computed from the variables; it includes the masses of the bounds only if these are given). */
+      MatrixXN bounds;      /**< Masses of the bounds on the states at the nodes \f$ \boldsymbol{\beta}_k = \mathbf{z}_{U,k} - \mathbf{z}_{L,k} \f$, not divided by the step, column \f$ k \f$ (\f$ N \times (n+1) \f$; NaN unless the bound multipliers are given). */
     };
 
     /**
@@ -965,6 +989,7 @@ namespace Sandals
       m.state.resize(this->m_nq, n + 1);
       m.invariants.resize(M, n);
       m.costate_right.setConstant(N, n + 1, nan);
+      m.bounds.setConstant(N, n + 1, nan);
       for (Integer k{0}; k < n; ++k) {
         Real const h_k{this->m_t_mesh(k+1) - this->m_t_mesh(k)};
         for (Integer i{0}; i < S; ++i) {
@@ -988,6 +1013,24 @@ namespace Sandals
 
     /**
     * Read the multipliers of the NLP as those of the optimal control problem (see Multipliers),
+    * including the masses of the bounds on the states \f$ \boldsymbol{\beta}_k = \mathbf{z}_{U,k} -
+    * \mathbf{z}_{L,k} \f$ (see Multipliers::bounds). The costate at \f$ t_0 \f$ is left NaN.
+    * \param[in] lambda The constraints multipliers (see the overload with the multipliers only).
+    * \param[in] z_lower The multipliers of the lower bounds of the variables \f$ \mathbf{z}_L \geq
+    * \mathbf{0} \f$, in IPOPT's convention and unscaled, as Sandals::IpoptResult::z_lower.
+    * \param[in] z_upper The multipliers of the upper bounds of the variables \f$ \mathbf{z}_U \geq
+    * \mathbf{0} \f$, as Sandals::IpoptResult::z_upper.
+    * \return The multipliers of the optimal control problem.
+    */
+    Multipliers multipliers(VectorX const & lambda, VectorX const & z_lower, VectorX const & z_upper) const
+    {
+      Multipliers m{this->multipliers(lambda)};
+      m.bounds = this->bound_masses(z_lower, z_upper);
+      return m;
+    }
+
+    /**
+    * Read the multipliers of the NLP as those of the optimal control problem (see Multipliers),
     * including the costate at \f$ t_0 \f$ from the transversality condition \f$ \mathbf{p}(t_0^-) =
     * -\nabla_{\mathbf{x}_0}(\phi + \boldsymbol{\lambda}_b^\top\mathbf{b}) \f$: the left limit, before
     * the masses at \f$ t_0 \f$, as at the other nodes, and the right limits \f$ \mathbf{p}(t_k^+) \f$
@@ -1003,15 +1046,91 @@ namespace Sandals
     * backward by the \f$ k \f$-th interval, \f$ \boldsymbol{\nu}_k + \sum_i
     * (\mathbf{JF}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{k,i} + h_k b_i\nabla_{\mathbf{x}}L_{k,i}) \f$,
     * and at \f$ t_n \f$ the transversality value \f$ \nabla_{\mathbf{x}_n}(\phi +
-    * \boldsymbol{\lambda}_b^\top\mathbf{b}) \f$. The multipliers of the bounds on the states, if
-    * active, are not included.
+    * \boldsymbol{\lambda}_b^\top\mathbf{b}) \f$, provided that no bound on the states is active at
+    * the node: the masses of the bounds \f$ \boldsymbol{\beta}_k \f$ are not known here (see the
+    * overload with the bound multipliers, which subtracts them too).
     * \param[in] z The NLP variables (the solution).
-    * \param[in] lambda The constraints multipliers (see the other overload).
+    * \param[in] lambda The constraints multipliers (see the overload with the multipliers only).
     * \return The multipliers of the optimal control problem.
     */
     Multipliers multipliers(VectorX const & z, VectorX const & lambda) const
     {
       Multipliers m{this->multipliers(lambda)};
+      this->costate_limits(z, lambda, m);
+      return m;
+    }
+
+    /**
+    * Read the multipliers of the NLP as those of the optimal control problem (see Multipliers),
+    * with the costate at \f$ t_0 \f$, the masses of the bounds on the states, and the right limits of
+    * the costate after all the masses at the nodes,
+    * \f[
+    *   \mathbf{p}(t_k^+) = (\mathbf{I} + \mathbf{S}_k)\,\mathbf{p}(t_k^-) -
+    *   \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_k - \boldsymbol{\beta}_k -
+    *   \mathbf{Jg}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{g,k} -
+    *   \mathbf{Jh}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{h,k-1} \text{,}
+    * \f]
+    * the complete stationarity of the Lagrangian in \f$ \mathbf{x}_k \f$ (see the overload without
+    * the bound multipliers).
+    * \param[in] z The NLP variables (the solution).
+    * \param[in] lambda The constraints multipliers (see the overload with the multipliers only).
+    * \param[in] z_lower The multipliers of the lower bounds of the variables, as Sandals::IpoptResult::z_lower.
+    * \param[in] z_upper The multipliers of the upper bounds of the variables, as Sandals::IpoptResult::z_upper.
+    * \return The multipliers of the optimal control problem.
+    */
+    Multipliers multipliers(VectorX const & z, VectorX const & lambda, VectorX const & z_lower,
+      VectorX const & z_upper) const
+    {
+      Multipliers m{this->multipliers(lambda, z_lower, z_upper)};
+      this->costate_limits(z, lambda, m);
+      return m;
+    }
+
+    /**
+    * Read the multipliers of the result of a solve (e.g., a Sandals::IpoptResult, or any type with
+    * the members \c z, \c lambda, \c z_lower and \c z_upper in IPOPT's convention) as those of the
+    * optimal control problem, with all the terms (see the overload with the variables and the bound
+    * multipliers).
+    * \tparam Result The type of the result.
+    * \param[in] result The result of the solve (its last iterate and multipliers).
+    * \return The multipliers of the optimal control problem.
+    */
+    template <typename Result>
+    requires requires (Result const & r) {r.z; r.lambda; r.z_lower; r.z_upper;}
+    Multipliers multipliers(Result const & result) const
+    {return this->multipliers(result.z, result.lambda, result.z_lower, result.z_upper);}
+
+  private:
+    /**
+    * Masses of the bounds on the states at the nodes, \f$ \boldsymbol{\beta}_k = \mathbf{z}_{U,k} -
+    * \mathbf{z}_{L,k} \f$ (see Multipliers): the multiplier of the bound written as the constraint
+    * \f$ \mathbf{x}_k \f$, in the sign convention of the constraints multipliers.
+    * \param[in] z_lower The multipliers of the lower bounds of the variables.
+    * \param[in] z_upper The multipliers of the upper bounds of the variables.
+    * \return The masses (\f$ N \times (n+1) \f$).
+    */
+    MatrixXN bound_masses(VectorX const & z_lower, VectorX const & z_upper) const
+    {
+      SANDALS_ASSERT(z_lower.size() == this->variables_number() && z_upper.size() == this->variables_number(),
+        "Sandals::Collocation::multipliers(...): wrong size of the bound multipliers.");
+      MatrixXN beta(N, this->m_n + 1);
+      for (Integer k{0}; k <= this->m_n; ++k) {
+        beta.col(k) = z_upper.template segment<N>(this->x_index(k)) - z_lower.template segment<N>(this->x_index(k));
+      }
+      return beta;
+    }
+
+    /**
+    * Complete the multipliers with the costate at \f$ t_0 \f$ and the right limits of the costate at
+    * the nodes (see the overloads of multipliers() with the variables). The masses of the bounds on
+    * the states are subtracted only if they are known (not NaN).
+    * \param[in] z The NLP variables (the solution).
+    * \param[in] lambda The constraints multipliers.
+    * \param[in,out] m The multipliers read from the NLP multipliers.
+    */
+    void costate_limits(VectorX const & z, VectorX const & lambda, Multipliers & m) const
+    {
+      SANDALS_ASSERT(z.size() == this->variables_number(), "Sandals::Collocation::multipliers(...): wrong size of the variables.");
       Integer const n{this->m_n};
       VectorF const x_0{this->x(z, 0)};
       VectorF const x_n{this->x(z, n)};
@@ -1022,8 +1141,10 @@ namespace Sandals
       }
       m.costate.col(0) = p_0;
 
-      // Right limits: the jumps of the masses, of the path constraints and of the projection
+      // Right limits: the jumps of the masses (of the pure state constraints and of the bounds), of
+      // the path constraints and of the projection
       auto const & sys{this->m_problem->system()};
+      bool const with_bounds{!m.bounds.hasNaN()};
       for (Integer k{0}; k <= n; ++k) {
         Real const t_k{this->m_t_mesh(k)};
         VectorF const x_k{this->x(z, k)};
@@ -1037,16 +1158,15 @@ namespace Sandals
         if (this->m_nq > 0) {
           p -= this->m_problem->state_constraints_jacobian(x_k, t_k).transpose() * m.state.col(k);
         }
+        if (with_bounds) {p -= m.bounds.col(k);}
         if (this->node_path_number() > 0) {
           MatrixX const Jg{this->m_problem->path_constraints_jacobian(x_k, this->u(z, std::min(k, n-1)), t_k)};
           p -= Jg.leftCols(N).transpose() * m.path_nodes.col(k);
         }
         m.costate_right.col(k) = p;
       }
-      return m;
     }
 
-  private:
     using MatrixW  =Eigen::Matrix<Real, 2*N+U, 2*N+U>; /**< Hessian in the stage arguments (x, x', u). */
     using MatrixPW = Eigen::Matrix<Real, 2*N+U, D>;     /**< Map from interval variables to stage arguments. */
     using MatrixPL = Eigen::Matrix<Real, N+U, D>;       /**< Map from interval variables to (x, u) arguments. */
