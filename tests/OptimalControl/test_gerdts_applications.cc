@@ -29,10 +29,15 @@ using namespace TestOCP;
 \*/
 
 TEST(GerdtsApplications, ChemicalReactor) {
+  // With states up to 1.5e5 the scaled dual infeasibility stagnates at the rounding level, about
+  // 1.3e-12 after the 4th iteration: the tolerance 1e-12 sits on that floor, and whether IPOPT
+  // reports Solve_Succeeded or Solved_To_Acceptable_Level depends on the rounding errors
+  IpoptOptions opts{options()};
+  opts.numerics["tol"] = 1.0e-11;
   std::vector<Real> J;
   for (Integer const n : {40, 80, 160}) {
     Shooting<6, 2, 0> reactor(std::make_shared<ChemicalReactor>(), n, 2);
-    ASSERT_TRUE(reactor.solve(ChemicalReactor::initial_states()));
+    ASSERT_TRUE(reactor.solve(ChemicalReactor::initial_states(), nullptr, opts));
     J.push_back(reactor.J);
     for (Integer k{0}; k <= n; ++k) {
       Eigen::Vector<Real, 6> const x{reactor.x(k)};

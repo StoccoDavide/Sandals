@@ -112,3 +112,30 @@ if(TARGET Sandals::CppAD AND TARGET Sandals::Ipopt)
   target_compile_options(test_derivative_checker PRIVATE $<$<CONFIG:Debug>:-O2>)
   add_test(NAME test_derivative_checker COMMAND test_derivative_checker WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR})
 endif()
+
+# Convenience targets (listed by `make help` in the build directory):
+#   run_<test>   builds and runs one test executable (from the tests build directory)
+#   build_tests  builds all the test executables
+#   check        builds all the test executables and runs them through ctest
+get_directory_property(SANDALS_TEST_NAMES TESTS)
+set(SANDALS_TEST_TARGETS test_problem)
+foreach(SANDALS_TEST IN LISTS SANDALS_TEST_NAMES)
+  list(APPEND SANDALS_TEST_TARGETS ${SANDALS_TEST})
+endforeach()
+foreach(SANDALS_TEST IN LISTS SANDALS_TEST_TARGETS)
+  add_custom_target(run_${SANDALS_TEST}
+    COMMAND ${SANDALS_TEST}
+    DEPENDS ${SANDALS_TEST}
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}
+    COMMENT "Running ${SANDALS_TEST}"
+    USES_TERMINAL
+  )
+endforeach()
+add_custom_target(build_tests DEPENDS ${SANDALS_TEST_TARGETS})
+add_custom_target(check
+  COMMAND ${CMAKE_CTEST_COMMAND} --output-on-failure
+  DEPENDS ${SANDALS_TEST_TARGETS}
+  WORKING_DIRECTORY ${CMAKE_BINARY_DIR}
+  USES_TERMINAL
+)
+set(SANDALS_TEST_TARGETS ${SANDALS_TEST_TARGETS} PARENT_SCOPE)

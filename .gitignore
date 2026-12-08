@@ -53,3 +53,5 @@ third_party/
 
 # Sandbox folder
 sandbox/
+build
+.DS_Store

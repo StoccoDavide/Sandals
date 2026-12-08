@@ -28,7 +28,21 @@ if(NOT TARGET Optimist::Optimist)
   option(OPTIMIST_BUILD_EXAMPLES OFF)
   option(OPTIMIST_ENABLE_PLOTTING OFF)
 
+  # Optimist bundles Eigen, whose CMakeLists sets CMP0146 to OLD (deprecated in CMake >= 3.27).
+  # Silence deprecation warnings from third-party code only, then restore the caller's setting.
+  # Eigen resets its policies with cmake_minimum_required, so inside it CMP0218 (CMake >= 4.4) is
+  # OLD and CMAKE_WARN_DEPRECATED is still honoured; set CMP0218 to OLD here too, to avoid the
+  # warning on the variable itself.
+  cmake_policy(PUSH)
+  if(POLICY CMP0218)
+    cmake_policy(SET CMP0218 OLD)
+  endif()
+  set(_sandals_warn_deprecated "${CMAKE_WARN_DEPRECATED}")
+  set(CMAKE_WARN_DEPRECATED OFF)
   fetchcontent_makeavailable(Optimist)
+  set(CMAKE_WARN_DEPRECATED "${_sandals_warn_deprecated}")
+  unset(_sandals_warn_deprecated)
+  cmake_policy(POP)
 else()
   get_target_property(OPTIMIST_INCLUDE_DIRS
     Optimist::Optimist

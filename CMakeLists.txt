@@ -102,6 +102,9 @@ if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
   if(SANDALS_ENABLE_PLOTTING)
     target_compile_definitions(Sandals INTERFACE SANDALS_ENABLE_PLOTTING)
   endif()
+
+  # Target `usage`: how to build and run the tests from the build directory
+  include(SandalsUsage)
 endif()
 
 if(MSVC)
