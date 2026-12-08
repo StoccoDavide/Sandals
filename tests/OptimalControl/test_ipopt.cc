@@ -714,16 +714,38 @@ public:
   {return MatrixF{{-std::sin(x(0))*l(0), 0.0}, {0.0, 0.0}};}
 };
 
+// Reduced coordinates xi = (theta, omega) of a Cartesian state on the invariants manifold, where
+//   x = chi(xi) = (L sin(theta), -L cos(theta), L omega cos(theta), L omega sin(theta)),
+// and the transpose of X = d chi/d xi, which maps a Cartesian costate p to the reduced one X^T p.
+// The rows of X^T are orthogonal to those of Jh_x (X^T H^T = 0): the normal parts of p drop.
+struct PendulumReducedCoordinates
+{
+  Real theta, omega;
+  Eigen::Matrix<Real, 2, 4> Xt;
+
+  PendulumReducedCoordinates(Eigen::Vector4d const & x, Real const L)
+    : theta{std::atan2(x(X), -x(Y))}
+  {
+    Real const c{std::cos(this->theta)}, s{std::sin(this->theta)};
+    this->omega = (x(VX)*c + x(VY)*s)/L;
+    this->Xt << L*c, L*s, -L*this->omega*s, L*this->omega*c,
+                0.0, 0.0, L*c,              L*s;
+  }
+
+  // The Cartesian state of the angle and the rate
+  static Eigen::Vector4d cartesian(Vector2 const & xi, Real const L)
+  {
+    Real const c{std::cos(xi(0))}, s{std::sin(xi(0))};
+    return Eigen::Vector4d(L*s, -L*c, L*xi(1)*c, L*xi(1)*s);
+  }
+};
+
 // Guess for both: theta = (V0 T/pi) sin(pi t/T), a free swing of the right speeds at the ends
 struct BoundedSwingGuess
 {
   Real T, V0;
   Vector2 angle(Real const t) const {return Vector2(V0*T/M_PI*std::sin(M_PI*t/T), V0*std::cos(M_PI*t/T));}
-  Eigen::Vector4d cartesian(Real const t) const
-  {
-    Vector2 const a{this->angle(t)};
-    return Eigen::Vector4d(std::sin(a(0)), -std::cos(a(0)), a(1)*std::cos(a(0)), a(1)*std::sin(a(0)));
-  }
+  Eigen::Vector4d cartesian(Real const t) const {return PendulumReducedCoordinates::cartesian(this->angle(t), 1.0);}
 };
 
 TEST(Ipopt, PureStateConstraintWithInvariants) {
@@ -813,11 +835,9 @@ TEST(Ipopt, PureStateConstraintWithInvariants) {
 
     // Reduced coordinates: X^T p is the costate of the angle ODE (X^T H^T = 0, so the normal parts
     // drop), and it jumps by the tangential gradient cos(theta) eta
-    Real const theta{std::atan2(x_k(X), -x_k(Y))};
-    Real const omega{x_k(VX)*std::cos(theta) + x_k(VY)*std::sin(theta)};
-    Matrix24 Xt;
-    Xt << std::cos(theta), std::sin(theta), -omega*std::sin(theta), omega*std::cos(theta),
-          0.0,             0.0,             std::cos(theta),        std::sin(theta);
+    PendulumReducedCoordinates const xi{x_k, 1.0};
+    Real const theta{xi.theta};
+    Matrix24 const & Xt{xi.Xt};
     EXPECT_LT((Xt*H.transpose()).norm(), 1.0e-12);
     EXPECT_LT((Xt*p_minus - m_angle.costate.col(k)).norm(), 1.0e-6*p_minus.norm());
     EXPECT_LT((Xt*(p_plus - p_minus) + Vector2(std::cos(theta)*eta(k), 0.0)).norm(), 1.0e-6);
@@ -833,6 +853,251 @@ TEST(Ipopt, PureStateConstraintWithInvariants) {
       EXPECT_LT(lambda_h.norm(), 50.0*h);
     }
   }
+}
+
+// Rest-to-rest transfer of the pendulum from the bottom to the angle THETA_T in time T, with minimum
+// control energy and the angular rate bounded, omega <= W_MAX. In Cartesian coordinates the bound is
+// on the angular momentum, q = x vy - y vx = L^2 omega <= L^2 W_MAX, a pure state constraint of order
+// one (q' contains the control through vx', vy'). The free transfer would peak at omega = 1.5
+// THETA_T/T; with W_MAX = 1.2 the rate is held at the bound on a boundary arc, t in [0.2515, 0.7794],
+// where the control balances gravity, u = m g tan(theta). Written on a Cartesian formulation with the
+// invariants (projected at the nodes).
+template <typename System>
+class PendulumRateBoundedOCP : public PendulumSwingUpOCP<System>
+{
+public:
+  using Base = PendulumSwingUpOCP<System>;
+  using typename Base::VectorF;
+  using typename Base::MatrixF;
+  using typename Base::VectorX;
+  using typename Base::MatrixX;
+  using Base::N;
+  static constexpr Real THETA_T{1.0}; // final angle (rad)
+  static constexpr Real W_MAX{1.2};   // bound on the angular rate (rad/s)
+
+  explicit PendulumRateBoundedOCP(Real const T) : Base(T) {}
+
+  // Hanging at rest, and x(T) = L sin(THETA_T), vx(T) = 0, y(T) <= 0 (the radial components are fixed
+  // by the invariants, see PendulumSwingUpOCP; the Jacobian is that of the base class)
+  VectorX boundary_conditions(VectorF const & x_ini, VectorF const & x_end) const override
+  {
+    PendulumParameters const p;
+    VectorX b(N + 3);
+    b.head(N) = x_ini - p.template hanging_at_rest<N>();
+    b(N)      = x_end(X) - p.L*std::sin(THETA_T);
+    b(N + 1)  = x_end(VX);
+    b(N + 2)  = x_end(Y);
+    return b;
+  }
+  VectorX boundary_conditions_lower() const override
+  {
+    VectorX lower(VectorX::Zero(N + 3));
+    lower(N + 2) = -std::numeric_limits<Real>::infinity();
+    return lower;
+  }
+  VectorX boundary_conditions_upper() const override {return VectorX::Zero(N + 3);}
+
+  Integer state_constraints_number() const override {return 1;}
+  VectorX state_constraints(VectorF const & x, Real) const override {return VectorX::Constant(1, x(X)*x(VY) - x(Y)*x(VX));}
+  VectorX state_constraints_upper() const override
+  {
+    PendulumParameters const p;
+    return VectorX::Constant(1, p.L*p.L*W_MAX);
+  }
+  MatrixX state_constraints_jacobian(VectorF const & x, Real) const override
+  {
+    MatrixX J(MatrixX::Zero(1, N));
+    J(0, X)  =  x(VY);
+    J(0, Y)  = -x(VX);
+    J(0, VX) = -x(Y);
+    J(0, VY) =  x(X);
+    return J;
+  }
+  MatrixF state_constraints_hessian(VectorF const &, Real, VectorX const & l) const override
+  {
+    MatrixF H(MatrixF::Zero());
+    H(X, VY) = H(VY, X) =  l(0);
+    H(Y, VX) = H(VX, Y) = -l(0);
+    return H;
+  }
+};
+
+// The same problem in the angle: the constraint is omega <= W_MAX. On the manifold the Cartesian
+// constraint is q(chi(xi)) = L^2 omega, so its masses are those of the angle ODE divided by L^2.
+class AngleRateBoundedOCP : public PendulumAngleOCP
+{
+public:
+  static constexpr Real THETA_T{1.0}, W_MAX{1.2};
+
+  explicit AngleRateBoundedOCP(Real const T) : PendulumAngleOCP(T) {}
+
+  VectorX boundary_conditions(VectorF const & x_ini, VectorF const & x_end) const override
+  {return VectorX{{x_ini(0), x_ini(1), x_end(0) - THETA_T, x_end(1)}};}
+
+  Integer state_constraints_number() const override {return 1;}
+  VectorX state_constraints(VectorF const & x, Real) const override {return VectorX::Constant(1, x(1));}
+  VectorX state_constraints_upper() const override {return VectorX::Constant(1, W_MAX);}
+  MatrixX state_constraints_jacobian(VectorF const &, Real) const override {return MatrixX{{0.0, 1.0}};}
+  MatrixF state_constraints_hessian(VectorF const &, Real, VectorX const &) const override {return MatrixF::Zero();}
+};
+
+TEST(Ipopt, PureStateConstraintArcWithInvariants) {
+  // A pure state constraint active on a boundary arc of positive length, at projected nodes. The
+  // constraint omega <= W_MAX is of order one and the Hamiltonian H = u^2/2 + p^T f is regular, so the
+  // measure of the continuous problem has no atoms: the costate is continuous, also at the junctions,
+  // and on the arc the measure has a density rho >= 0 (which may jump at the junctions, with the
+  // derivative of the control). In the angle, from u = -p_omega cos(theta)/(m L) and the arc conditions
+  // omega = W_MAX, u = m g tan(theta),
+  //   p_omega = -m^2 g L sin(theta)/cos(theta)^2,   rho = -p_theta - p_omega',
+  //   p_omega' = -m^2 g L W_MAX (1 + sin(theta)^2)/cos(theta)^3.
+  // The transcription imposes q at the nodes, so the measure is represented by masses eta_k: about
+  // h rho(t_k) at the nodes inside the arc (node k stands for [t_k - h/2, t_k + h/2]), a fraction of it
+  // at the two nodes where the arc starts and ends, and none elsewhere. Each mass jumps the costate by
+  // O(h), and the identities of the projection hold at every node of the arc: H p(t_k^-) = 0, the
+  // tangential jump P (p^+ - p^-) = -P Jq^T eta + P S p^-, and lambda_h = -G Jq^T eta - G (p^+ - S p^-).
+  // Unlike at an atom, on the arc -G Jq^T eta is O(h), as the remainder -G p^+: the invariants
+  // multipliers are O(h) everywhere, and they switch on -G Jq^T eta at the junctions while the
+  // remainder is continuous through them. Reference values of the continuous problem (the angle ODE
+  // with 1280 intervals): J = 17.91015, junctions 0.25146 and 0.77937, total mass L^2 int rho = 38.278.
+  using OCP = PendulumRateBoundedOCP<PendulumIndex0<2>>;
+  using Matrix24 = Eigen::Matrix<Real, 2, 4>;
+  using Matrix4  = Eigen::Matrix4d;
+  using Vector4  = Eigen::Vector4d;
+  Integer const n{40};
+  Real const T{1.0}, h{T/n}, W{OCP::W_MAX};
+  PendulumParameters const par;
+  Real const L2{par.L*par.L};
+  RadauIIA5Tableau<Real> const tableau;
+
+  // Guess for both: theta = THETA_T (3 s^2 - 2 s^3), s = t/T, which violates the bound (peak 1.5)
+  auto const angle_guess = [T] (Real const t) {
+    Real const s{t/T};
+    return Vector2(OCP::THETA_T*(3.0 - 2.0*s)*s*s, OCP::THETA_T*6.0*(1.0 - s)*s/T);
+  };
+
+  auto const ocp{std::make_shared<OCP>(T)};
+  Collocation<Real, 3, 4, 1, 2> nlp(ocp, tableau, n);
+  nlp.guess([&] (Real t) {return PendulumReducedCoordinates::cartesian(angle_guess(t), par.L);}, [] (Real) {return Vector1(0.0);});
+  IpoptResult const result{ipopt_solve(nlp, quiet_options())};
+  ASSERT_TRUE(result.optimal());
+  VectorX const & z{nlp.guess()};
+  auto const m{nlp.multipliers(z, result.lambda)};
+
+  auto const angle_ocp{std::make_shared<AngleRateBoundedOCP>(T)};
+  Collocation<Real, 3, 2, 1> angle_nlp(angle_ocp, tableau, n);
+  angle_nlp.guess(angle_guess, [] (Real) {return Vector1(0.0);});
+  IpoptResult const angle_result{ipopt_solve(angle_nlp, quiet_options())};
+  ASSERT_TRUE(angle_result.optimal());
+  auto const m_angle{angle_nlp.multipliers(angle_nlp.guess(), angle_result.lambda)};
+  EXPECT_NEAR(result.objective, angle_result.objective, 1.0e-8*angle_result.objective);
+  EXPECT_NEAR(result.objective, 17.91015, 1.0e-3); // 17.91047
+
+  // The arc: the nodes with a mass are consecutive, there the rate is at the bound, elsewhere it is
+  // below; the masses are those of the angle ODE, with the factor L^2 of the chain rule
+  Eigen::RowVectorXd const eta{m.state.row(0)};
+  Integer k_in{-1}, k_out{-1};
+  for (Integer k{0}; k <= n; ++k) {
+    if (eta(k) > 1.0e-6) {
+      if (k_in < 0) {k_in = k;}
+      k_out = k;
+    }
+  }
+  ASSERT_GT(k_in, 0);
+  EXPECT_GE(k_out - k_in, 15); // nodes 10 to 31
+  EXPECT_LT(k_out, n);
+  for (Integer k{0}; k <= n; ++k) {
+    SCOPED_TRACE("node " + std::to_string(k));
+    Real const q_k{ocp->state_constraints(nlp.x(z, k), k*h)(0)};
+    if (k >= k_in && k <= k_out) {
+      EXPECT_NEAR(q_k, L2*W, 2.0e-8); // IPOPT relaxes the bounds by 1e-8
+      EXPECT_GT(eta(k), 0.1);
+    } else {
+      EXPECT_LT(q_k, L2*W - 5.0e-3); // 0.0125 at the nodes next to the arc
+      EXPECT_LT(std::abs(eta(k)), 1.0e-8);
+    }
+    EXPECT_LT(std::abs(L2*eta(k) - m_angle.state(0, k)), 1.0e-6*eta.maxCoeff());
+  }
+
+  // Along the arc: the masses are h rho, with rho from the costate by the arc conditions (to 0.2%, the
+  // O(h) of the sides of the node); at the junction nodes they are a fraction of it, which locates the
+  // junctions inside their cells. There are no atoms. The rate costate p_omega jumps by L^2 eta_k at
+  // each node (its two sides are O(h) apart), and the mean of the sides follows the arc condition.
+  auto const & sys{ocp->system()};
+  auto const density = [&] (Integer const k) {
+    PendulumReducedCoordinates const xi{nlp.x(z, k), par.L};
+    Real const c{std::cos(xi.theta)}, s{std::sin(xi.theta)};
+    Real const p_omega_dot{-par.m*par.m*par.g*par.L*W*(1.0 + s*s)/(c*c*c)};
+    return -(xi.Xt*m.costate.col(k))(0) - p_omega_dot;
+  };
+  for (Integer k{k_in}; k <= k_out; ++k) {
+    SCOPED_TRACE("node " + std::to_string(k));
+    Real const rho{density(k)};
+    EXPECT_GT(rho, 40.0); // 44 to 135
+    if (k == k_in || k == k_out) {
+      EXPECT_LT(L2*eta(k), 1.01*h*rho);
+    } else {
+      EXPECT_NEAR(L2*eta(k)/h, rho, 5.0e-3*rho);
+      PendulumReducedCoordinates const xi{nlp.x(z, k), par.L};
+      Real const c{std::cos(xi.theta)}, s{std::sin(xi.theta)};
+      Real const p_omega{(xi.Xt*(m.costate.col(k) + m.costate_right.col(k)))(1)/2.0};
+      Real const p_omega_arc{-par.m*par.m*par.g*par.L*s/(c*c)};
+      EXPECT_NEAR(p_omega, p_omega_arc, 5.0e-3*std::abs(p_omega_arc)); // 0.15% to 0.2%
+    }
+  }
+  Real const t_in{k_in*h + h/2.0 - L2*eta(k_in)/density(k_in)};
+  Real const t_out{k_out*h - h/2.0 + L2*eta(k_out)/density(k_out)};
+  std::cout << "Arc: nodes " << k_in << " to " << k_out << ", junctions " << t_in << " and " << t_out
+    << ", total mass " << L2*eta.sum() << std::endl;
+  EXPECT_NEAR(t_in, 0.25146, 2.0e-3);
+  EXPECT_NEAR(t_out, 0.77937, 2.0e-3);
+  EXPECT_NEAR(L2*eta.sum(), 38.278, 0.3); // 38.454, the error of the junction cells
+
+  // The projection identities at every node, and the reduced costates against the angle ODE
+  Vector2 r_in[2], r_out[2], gq_in[2], gq_out[2];
+  for (Integer k{1}; k <= n; ++k) {
+    SCOPED_TRACE("node " + std::to_string(k));
+    Real const t_k{k*h};
+    Vector4 const x_k{nlp.x(z, k)};
+    Matrix24 const H{sys->Jh_x(x_k, t_k)};
+    Matrix24 const G{(H*H.transpose()).inverse()*H};
+    Matrix4 const P{Matrix4::Identity() - H.transpose()*G};
+    Matrix4 const S_k{sys->Hh_x_x(x_k, t_k, nlp.mu(z, k-1))};
+    Vector4 const Jq_eta{ocp->state_constraints_jacobian(x_k, t_k).transpose()*m.state.col(k)};
+    Vector4 const p_minus{m.costate.col(k)}, p_plus{m.costate_right.col(k)};
+    Vector2 const lambda_h{m.invariants.col(k-1)};
+
+    EXPECT_LT((H*p_minus).norm(), 1.0e-12*p_minus.norm());
+    EXPECT_LT((S_k*p_minus).norm(), 1.0e-6);
+    EXPECT_LT((P*(p_plus - p_minus) + P*Jq_eta - P*S_k*p_minus).norm(), 1.0e-10);
+    EXPECT_LT((lambda_h + G*Jq_eta + G*(p_plus - S_k*p_minus)).norm(), 1.0e-10);
+
+    // The reduced costates on both sides of the node, and the jump by the tangential gradient of q,
+    // X^T Jq^T = (0, L^2)
+    PendulumReducedCoordinates const xi{x_k, par.L};
+    EXPECT_LT((xi.Xt*p_minus - m_angle.costate.col(k)).norm(), 1.0e-6*p_minus.norm());
+    if (k < n) {EXPECT_LT((xi.Xt*p_plus - m_angle.costate_right.col(k)).norm(), 1.0e-6*p_plus.norm());}
+    EXPECT_LT((xi.Xt*(p_plus - p_minus) + Vector2(0.0, L2*eta(k))).norm(), 1.0e-6);
+
+    // The invariants multipliers: the normal part of the masses -G Jq^T eta and the remainder
+    // -G (p^+ - S p^-) are both O(h), on the arc and off it (the remainder up to 815 h, near T), and on
+    // the arc the remainder is of the size of the normal part: lambda_h is not dominated by it
+    Vector2 const normal{-G*Jq_eta}, remainder{lambda_h - normal};
+    if (k < n) {
+      EXPECT_LT(normal.norm(), 100.0*h);     // 74 h
+      EXPECT_LT(remainder.norm(), 1200.0*h); // 815 h
+      if (k >= k_in && k <= k_out) {EXPECT_GT(remainder.norm(), 0.5*normal.norm());} // 0.9 to 2.5
+    }
+    for (Integer const side : {0, 1}) {
+      if (k == k_in - 1 + 2*side) {r_in[side] = remainder; gq_in[side] = normal;}
+      if (k == k_out - 1 + 2*side) {r_out[side] = remainder; gq_out[side] = normal;}
+    }
+  }
+
+  // Through each junction, -G Jq^T eta switches on (or off), while the remainder is continuous
+  std::cout << "Junction in: normal jump " << (gq_in[1] - gq_in[0]).norm() << ", remainder jump " << (r_in[1] - r_in[0]).norm()
+    << "; out: normal jump " << (gq_out[1] - gq_out[0]).norm() << ", remainder jump " << (r_out[1] - r_out[0]).norm() << std::endl;
+  EXPECT_LT((r_in[1] - r_in[0]).norm(), 0.3*(gq_in[1] - gq_in[0]).norm());   // 0.048 against 0.680
+  EXPECT_LT((r_out[1] - r_out[0]).norm(), 0.3*(gq_out[1] - gq_out[0]).norm()); // 0.330 against 1.851
 }
 
 /*\
