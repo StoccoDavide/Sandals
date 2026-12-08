@@ -35,7 +35,7 @@ using Vector2 = Eigen::Vector<Real, 2>;
 IpoptOptions quiet_options()
 {
   IpoptOptions opts;
-  opts.integers["print_level"] = 0;
+  opts.integers["print_level"] = std::getenv("SANDALS_IPOPT_DEBUG") ? 5 : 0; // SANDALS_IPOPT_DEBUG=1 prints the iterations
   opts.strings["sb"] = "yes";
   opts.numerics["tol"] = 1.0e-12;
   return opts;
@@ -226,7 +226,8 @@ private:
 // Solve the swing-up with RadauIIA5 on n intervals, with continuation on the control bound (each
 // solve is warm-started from the previous one).
 template <typename System>
-SwingUpResult solve_swing_up(Real const T, Integer const n, std::vector<Real> const & u_max_sequence)
+SwingUpResult solve_swing_up(Real const T, Integer const n, std::vector<Real> const & u_max_sequence,
+                             IpoptOptions const & opts = quiet_options())
 {
   using OCP = PendulumSwingUpOCP<System>;
   constexpr Integer N{OCP::N}, M{OCP::M};
@@ -239,7 +240,7 @@ SwingUpResult solve_swing_up(Real const T, Integer const n, std::vector<Real> co
   SwingUpResult result;
   for (Real const u_max : u_max_sequence) {
     ocp->u_bounds(Vector1(-u_max), Vector1(u_max));
-    result.succeeded = result.succeeded && ipopt_solve(nlp, quiet_options(), result.J) == Ipopt::Solve_Succeeded;
+    result.succeeded = result.succeeded && ipopt_solve(nlp, opts, result.J) == Ipopt::Solve_Succeeded;
   }
   result.X = nlp.x_mesh(nlp.guess());
   result.U = nlp.u_mesh(nlp.guess());
@@ -292,11 +293,15 @@ Real const UNBOUNDED{std::numeric_limits<Real>::infinity()};
 
 TEST(Ipopt, Index3PendulumUnbounded) {
   // The index-3 DAE solved directly converges to the ODE optimum. The position constraint is exact at
-  // the nodes, the hidden velocity constraint converges as O(h^3).
+  // the nodes, the hidden velocity constraint converges as O(h^3). The KKT system of the index-3
+  // collocation is ill conditioned: with n = 80 the dual infeasibility stagnates at 2e-11 - 2e-10
+  // once the optimum is reached (steps ~1e-10), above the default tolerance 1e-12.
+  IpoptOptions opts{quiet_options()};
+  opts.numerics["tol"] = 1.0e-10;
   Real velocity_drift_previous{0.0};
   for (Integer n : {20, 40, 80}) {
     SwingUpResult const ode{solve_angle_ode(2.0, n, {UNBOUNDED})};
-    SwingUpResult const dae{solve_swing_up<PendulumIndex3>(2.0, n, {UNBOUNDED})};
+    SwingUpResult const dae{solve_swing_up<PendulumIndex3>(2.0, n, {UNBOUNDED}, opts)};
     ASSERT_TRUE(ode.succeeded && dae.succeeded) << "n = " << n;
     if (n >= 40) {EXPECT_NEAR(dae.J, ode.J, 1.0e-4*ode.J) << "n = " << n;}
     EXPECT_LT(dae.position_drift(), 1.0e-9);
