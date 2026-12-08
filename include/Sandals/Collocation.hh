@@ -885,9 +885,9 @@ namespace Sandals
     *   followed by a Runge-Kutta step of the adjoint equation. So \f$ \boldsymbol{\nu}_k \f$ is the
     *   costate before (left of) the masses at \f$ t_{k+1} \f$, and the costate after them is \f$
     *   \mathbf{p}(t_k^+) = \mathbf{p}(t_k^-) - \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_k -
-    *   \mathbf{Jg}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{g,k} \f$. The bounds on the states act as
-    *   pure state constraints too, with masses \f$ \mathbf{z}_U - \mathbf{z}_L \f$ (IPOPT's bound
-    *   multipliers, not used here).
+    *   \mathbf{Jg}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{g,k} \f$ (see Multipliers::costate_right). The
+    *   bounds on the states act as pure state constraints too, with masses \f$ \mathbf{z}_U -
+    *   \mathbf{z}_L \f$ (IPOPT's bound multipliers, not used here).
     * - \f$ \mathbf{p}(t_{k,i}) \approx -\boldsymbol{\mu}(t_{k,i}) \f$, minus the density of the
     *   dynamics: the stationarity in \f$ \mathbf{K}_{k,j} \f$ gives \f$ \boldsymbol{\mu}_{k,j} +
     *   \boldsymbol{\nu}_k = O(h_k) \f$ (exactly zero at the last stage of a stiffly accurate method,
@@ -897,6 +897,36 @@ namespace Sandals
     * - \f$ \mathbf{p}(t_0^-) = -\nabla_{\mathbf{x}_0}(\phi + \boldsymbol{\lambda}_b^\top\mathbf{b}) \f$,
     *   the transversality condition, which needs the gradients at the solution (see the overload of
     *   multipliers() with the variables).
+    *
+    * <b>Costate with invariants.</b> On the invariants manifold the costate is defined up to its
+    * components normal to the manifold, i.e., in the range of \f$ \mathbf{Jh}_{\mathbf{x}}^\top \f$:
+    * only its tangent components \f$ \mathbf{P}_k\mathbf{p} \f$, with \f$ \mathbf{P}_k \f$ the
+    * orthogonal projector onto \f$ \ker\mathbf{Jh}_{\mathbf{x}}(\mathbf{x}_k, t_k) \f$, are
+    * comparable with those of another formulation (e.g., the reduced coordinates \f$ \boldsymbol{\xi} \f$
+    * of a parametrization \f$ \mathbf{x} = \boldsymbol{\chi}(\boldsymbol{\xi}, t) \f$ of the manifold
+    * have the costate \f$ \partial_{\boldsymbol{\xi}}\boldsymbol{\chi}^\top\mathbf{p} \f$). The
+    * continuity multiplier still gives the left limit, \f$ \mathbf{p}(t_{k+1}^-) \approx
+    * \boldsymbol{\nu}_k \f$, and the projection makes it tangent, \f$ \mathbf{Jh}_{\mathbf{x}}(
+    * \mathbf{x}_{k+1}, t_{k+1})\,\boldsymbol{\nu}_k = \mathbf{0} \f$ exactly, so no correction is
+    * needed. The right limit instead, the costate propagated backward by the next interval, has a
+    * normal component, and the stationarity in \f$ \mathbf{x}_{k+1} \f$ becomes
+    * \f[
+    *   \mathbf{p}(t_{k+1}^+) = (\mathbf{I} + \mathbf{S}_{k+1})\,\mathbf{p}(t_{k+1}^-) -
+    *   \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_{k+1} - \mathbf{Jg}_{\mathbf{x}}^\top
+    *   \boldsymbol{\lambda}_{g,k+1} - \mathbf{Jh}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{h,k}
+    *   \text{,} \qquad \mathbf{S}_{k+1} = \partial_{\mathbf{x}}^2(\boldsymbol{\mu}_k^\top\mathbf{h})
+    *   (\mathbf{x}_{k+1}, t_{k+1}) \text{,}
+    * \f]
+    * with \f$ \boldsymbol{\lambda}_{h,k} \f$ the multipliers of the invariants rows and \f$
+    * \boldsymbol{\mu}_k \f$ the projection variables mu(z, k) (so \f$ \mathbf{S}_{k+1} = O(h^{p+1})
+    * \f$).
+    * Projected on the tangent space, the masses jump the costate by their tangential part only, \f$
+    * \mathbf{P}(\mathbf{p}^+ - \mathbf{p}^-) = -\mathbf{P}\mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta} +
+    * O(h^{p+1}) \f$, while their normal part is absorbed by the multipliers of the invariants, \f$
+    * \boldsymbol{\lambda}_{h,k} = -(\mathbf{Jh}_{\mathbf{x}}\mathbf{Jh}_{\mathbf{x}}^\top)^{-1}
+    * \mathbf{Jh}_{\mathbf{x}}(\mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_{k+1} + \mathbf{p}(t_{k+1}^+)
+    * - \mathbf{S}_{k+1}\mathbf{p}(t_{k+1}^-)) \f$, which is \f$ O(h) \f$ away from the masses. The
+    * right limits are returned by the overload of multipliers() with the variables.
     *
     * These approximations converge with the order of the discrete adjoint scheme, which for the
     * collocation methods (with \f$ \sum_i b_i a_{ij} = b_j(1 - c_j) \f$) is the order of the method
@@ -910,6 +940,7 @@ namespace Sandals
       MatrixX  path_nodes;  /**< Multipliers of the path constraints at the nodes, as they are, column \f$ k \f$ (\f$ n_g \times (n+1) \f$, zero for the rows not imposed there). */
       MatrixX  state;       /**< Masses of the pure state constraints at the nodes \f$ \boldsymbol{\eta}_k \f$, not divided by the step, column \f$ k \f$ (\f$ n_q \times (n+1) \f$). */
       MatrixX  invariants;  /**< Multipliers of the invariants rows \f$ \mathbf{h}(\mathbf{x}_{k+1}) = \mathbf{0} \f$ of the projection, as they are, column \f$ k \f$ (\f$ M \times n \f$). */
+      MatrixXN costate_right; /**< Costate at the nodes after the masses \f$ \mathbf{p}(t_k^+) \f$, from the stationarity in \f$ \mathbf{x}_k \f$, column \f$ k \f$ (\f$ N \times (n+1) \f$; NaN unless computed from the variables). */
     };
 
     /**
@@ -933,6 +964,7 @@ namespace Sandals
       m.path_nodes.resize(this->m_ng, n + 1);
       m.state.resize(this->m_nq, n + 1);
       m.invariants.resize(M, n);
+      m.costate_right.setConstant(N, n + 1, nan);
       for (Integer k{0}; k < n; ++k) {
         Real const h_k{this->m_t_mesh(k+1) - this->m_t_mesh(k)};
         for (Integer i{0}; i < S; ++i) {
@@ -958,8 +990,21 @@ namespace Sandals
     * Read the multipliers of the NLP as those of the optimal control problem (see Multipliers),
     * including the costate at \f$ t_0 \f$ from the transversality condition \f$ \mathbf{p}(t_0^-) =
     * -\nabla_{\mathbf{x}_0}(\phi + \boldsymbol{\lambda}_b^\top\mathbf{b}) \f$: the left limit, before
-    * the masses at \f$ t_0 \f$, as at the other nodes. The multipliers of the bounds on \f$
-    * \mathbf{x}_0 \f$, if active, are not included.
+    * the masses at \f$ t_0 \f$, as at the other nodes, and the right limits \f$ \mathbf{p}(t_k^+) \f$
+    * at every node, after the masses of the pure state constraints, the path constraints at the
+    * node, and (with invariants) the projection,
+    * \f[
+    *   \mathbf{p}(t_k^+) = (\mathbf{I} + \mathbf{S}_k)\,\mathbf{p}(t_k^-) -
+    *   \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_k - \mathbf{Jg}_{\mathbf{x}}^\top
+    *   \boldsymbol{\lambda}_{g,k} - \mathbf{Jh}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{h,k-1} \text{,}
+    * \f]
+    * with the last two terms only for \f$ k \geq 1 \f$ (see Multipliers). It is the stationarity of
+    * the Lagrangian in \f$ \mathbf{x}_k \f$: for \f$ k < n \f$ it equals the costate propagated
+    * backward by the \f$ k \f$-th interval, \f$ \boldsymbol{\nu}_k + \sum_i
+    * (\mathbf{JF}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{k,i} + h_k b_i\nabla_{\mathbf{x}}L_{k,i}) \f$,
+    * and at \f$ t_n \f$ the transversality value \f$ \nabla_{\mathbf{x}_n}(\phi +
+    * \boldsymbol{\lambda}_b^\top\mathbf{b}) \f$. The multipliers of the bounds on the states, if
+    * active, are not included.
     * \param[in] z The NLP variables (the solution).
     * \param[in] lambda The constraints multipliers (see the other overload).
     * \return The multipliers of the optimal control problem.
@@ -967,14 +1012,37 @@ namespace Sandals
     Multipliers multipliers(VectorX const & z, VectorX const & lambda) const
     {
       Multipliers m{this->multipliers(lambda)};
+      Integer const n{this->m_n};
       VectorF const x_0{this->x(z, 0)};
-      VectorF const x_n{this->x(z, this->m_n)};
+      VectorF const x_n{this->x(z, n)};
       VectorF p_0{-this->m_problem->mayer_gradient(x_0, x_n).template head<N>()};
       if (this->m_nb > 0) {
         MatrixX const Jb{this->m_problem->boundary_conditions_jacobian(x_0, x_n)};
         p_0 -= Jb.leftCols(N).transpose() * lambda.segment(this->boundary_row(), this->m_nb);
       }
       m.costate.col(0) = p_0;
+
+      // Right limits: the jumps of the masses, of the path constraints and of the projection
+      auto const & sys{this->m_problem->system()};
+      for (Integer k{0}; k <= n; ++k) {
+        Real const t_k{this->m_t_mesh(k)};
+        VectorF const x_k{this->x(z, k)};
+        VectorF p{m.costate.col(k)};
+        if constexpr (M > 0) {
+          if (k > 0) {
+            p += sys->Hh_x_x(x_k, t_k, this->mu(z, k-1)) * m.costate.col(k);
+            p -= sys->Jh_x(x_k, t_k).transpose() * m.invariants.col(k-1);
+          }
+        }
+        if (this->m_nq > 0) {
+          p -= this->m_problem->state_constraints_jacobian(x_k, t_k).transpose() * m.state.col(k);
+        }
+        if (this->node_path_number() > 0) {
+          MatrixX const Jg{this->m_problem->path_constraints_jacobian(x_k, this->u(z, std::min(k, n-1)), t_k)};
+          p -= Jg.leftCols(N).transpose() * m.path_nodes.col(k);
+        }
+        m.costate_right.col(k) = p;
+      }
       return m;
     }
 

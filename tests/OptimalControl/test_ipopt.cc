@@ -504,6 +504,211 @@ TEST(Ipopt, PureStateConstraintMultipliers) {
   EXPECT_LT((m_scaled.dynamics - m.dynamics).lpNorm<Eigen::Infinity>(), 1.0e-6);
 }
 
+/*\
+ |  Pure state constraint at the projected nodes: the masses and the projection on the invariants
+\*/
+
+// Pendulum version of the Bryson-Denham problem: the bob leaves the bottom with speed V0 and is back
+// there at T with the opposite velocity, with minimum control energy and the horizontal position
+// bounded, x <= X_MAX, a pure state constraint of order two. On the boundary arc the control holds the
+// bob at rest. Written on a Cartesian formulation with the invariants (projected at the nodes).
+template <typename System>
+class PendulumBoundedSwingOCP : public PendulumSwingUpOCP<System>
+{
+public:
+  using Base = PendulumSwingUpOCP<System>;
+  using typename Base::VectorF;
+  using typename Base::MatrixF;
+  using typename Base::VectorX;
+  using typename Base::MatrixX;
+  using Base::N;
+  static constexpr Real V0{2.0};    // initial speed (m/s)
+  static constexpr Real X_MAX{0.4}; // bound on x (m)
+
+  explicit PendulumBoundedSwingOCP(Real const T) : Base(T) {}
+
+  // At the bottom with speed V0 (and the consistent lambda, if it is a state)
+  static VectorF initial_state()
+  {
+    PendulumParameters const p;
+    VectorF x{p.template hanging_at_rest<N>()};
+    x(VX) = V0;
+    if constexpr (N > LAMBDA) {x(LAMBDA) = p.m*(V0*V0 + p.g*p.L)/(2.0*p.L*p.L);}
+    return x;
+  }
+
+  // The initial state, and x(T) = 0, vx(T) = -V0, y(T) <= 0 (the radial components are fixed by the
+  // invariants, see PendulumSwingUpOCP)
+  VectorX boundary_conditions(VectorF const & x_ini, VectorF const & x_end) const override
+  {
+    VectorX b(N + 3);
+    b.head(N) = x_ini - initial_state();
+    b(N)      = x_end(X);
+    b(N + 1)  = x_end(VX) + V0;
+    b(N + 2)  = x_end(Y);
+    return b;
+  }
+  VectorX boundary_conditions_lower() const override
+  {
+    VectorX lower(VectorX::Zero(N + 3));
+    lower(N + 2) = -std::numeric_limits<Real>::infinity();
+    return lower;
+  }
+  VectorX boundary_conditions_upper() const override {return VectorX::Zero(N + 3);}
+
+  Integer state_constraints_number() const override {return 1;}
+  VectorX state_constraints(VectorF const & x, Real) const override {return VectorX::Constant(1, x(X));}
+  VectorX state_constraints_upper() const override {return VectorX::Constant(1, X_MAX);}
+  MatrixX state_constraints_jacobian(VectorF const &, Real) const override
+  {
+    MatrixX J(MatrixX::Zero(1, N));
+    J(0, X) = 1.0;
+    return J;
+  }
+  MatrixF state_constraints_hessian(VectorF const &, Real, VectorX const &) const override {return MatrixF::Zero();}
+};
+
+// The same problem in the angle (reduced coordinates on the invariants manifold): the constraint is
+// sin(theta) <= X_MAX, whose gradient is the tangential gradient of x.
+class AngleBoundedSwingOCP : public PendulumAngleOCP
+{
+public:
+  static constexpr Real V0{2.0}, X_MAX{0.4};
+
+  explicit AngleBoundedSwingOCP(Real const T) : PendulumAngleOCP(T) {}
+
+  VectorX boundary_conditions(VectorF const & x_ini, VectorF const & x_end) const override
+  {return VectorX{{x_ini(0), x_ini(1) - V0, x_end(0), x_end(1) + V0}};}
+
+  Integer state_constraints_number() const override {return 1;}
+  VectorX state_constraints(VectorF const & x, Real) const override {return VectorX::Constant(1, std::sin(x(0)));}
+  VectorX state_constraints_upper() const override {return VectorX::Constant(1, X_MAX);}
+  MatrixX state_constraints_jacobian(VectorF const & x, Real) const override {return MatrixX{{std::cos(x(0)), 0.0}};}
+  MatrixF state_constraints_hessian(VectorF const & x, Real, VectorX const & l) const override
+  {return MatrixF{{-std::sin(x(0))*l(0), 0.0}, {0.0, 0.0}};}
+};
+
+// Guess for both: theta = (V0 T/pi) sin(pi t/T), a free swing of the right speeds at the ends
+struct BoundedSwingGuess
+{
+  Real T, V0;
+  Vector2 angle(Real const t) const {return Vector2(V0*T/M_PI*std::sin(M_PI*t/T), V0*std::cos(M_PI*t/T));}
+  Eigen::Vector4d cartesian(Real const t) const
+  {
+    Vector2 const a{this->angle(t)};
+    return Eigen::Vector4d(std::sin(a(0)), -std::cos(a(0)), a(1)*std::cos(a(0)), a(1)*std::sin(a(0)));
+  }
+};
+
+TEST(Ipopt, PureStateConstraintWithInvariants) {
+  // At a node projected on the invariants h = 0 (H = Jh_x, P the projector onto ker H, G = (H H^T)^{-1}
+  // H), the stationarity of the Lagrangian in x_k reads
+  //   p(t_k^+) = (I + S_k) p(t_k^-) - Jq^T eta_k - H^T lambda_h,      H p(t_k^-) = 0,
+  // so the mass eta_k jumps the tangent costate by its tangential part -P Jq^T eta_k only, while its
+  // normal part goes to the multipliers of the invariants,
+  //   lambda_h = -G Jq^T eta_k - G (p(t_k^+) - S_k p(t_k^-)),   with G p(t_k^+) = O(h).
+  // In the reduced coordinates (theta, omega) of the manifold, x = chi(theta, omega), the costate is
+  // X^T p with X = d chi/d(theta, omega), and the constraint acts through the tangential gradient
+  // X^T Jq^T = [cos(theta), 0]^T: the masses and the reduced costates are those of the angle ODE. Here
+  // the bob touches the bound at the apex of the swing, t = T/2, the node 20 (a touch point, with a
+  // single mass of about 34).
+  using OCP = PendulumBoundedSwingOCP<PendulumIndex0<2>>;
+  using Matrix24 = Eigen::Matrix<Real, 2, 4>;
+  using Matrix4  = Eigen::Matrix4d;
+  using Vector4  = Eigen::Vector4d;
+  Integer const n{40}, S{3}, j{20};
+  Real const T{1.0}, h{T/n};
+  RadauIIA5Tableau<Real> const tableau;
+  BoundedSwingGuess const guess{T, OCP::V0};
+
+  auto const ocp{std::make_shared<OCP>(T)};
+  Collocation<Real, 3, 4, 1, 2> nlp(ocp, tableau, n);
+  nlp.guess([&guess] (Real t) {return guess.cartesian(t);}, [] (Real) {return Vector1(0.0);});
+  IpoptResult const result{ipopt_solve(nlp, quiet_options())};
+  ASSERT_TRUE(result.optimal());
+  VectorX const & z{nlp.guess()};
+  auto const m{nlp.multipliers(z, result.lambda)};
+
+  auto const angle_ocp{std::make_shared<AngleBoundedSwingOCP>(T)};
+  Collocation<Real, 3, 2, 1> angle_nlp(angle_ocp, tableau, n);
+  angle_nlp.guess([&guess] (Real t) {return guess.angle(t);}, [] (Real) {return Vector1(0.0);});
+  IpoptResult const angle_result{ipopt_solve(angle_nlp, quiet_options())};
+  ASSERT_TRUE(angle_result.optimal());
+  auto const m_angle{angle_nlp.multipliers(angle_nlp.guess(), angle_result.lambda)};
+  EXPECT_NEAR(result.objective, angle_result.objective, 1.0e-8*angle_result.objective);
+
+  // The bound is touched at the node j only, where the mass sits; the masses are those of the angle ODE
+  Eigen::RowVectorXd const eta{m.state.row(0)};
+  EXPECT_NEAR(nlp.x(z, j)(X), OCP::X_MAX, 2.0e-8); // IPOPT relaxes the bounds by 1e-8
+  EXPECT_LE(nlp.x_mesh(z).row(X).maxCoeff(), OCP::X_MAX + 2.0e-8);
+  EXPECT_TRUE((eta.array() >= -1.0e-10).all());
+  EXPECT_GT(eta(j), 30.0);
+  EXPECT_LT(eta.sum() - eta(j), 1.0e-8);
+  EXPECT_LT((eta - m_angle.state.row(0)).lpNorm<Eigen::Infinity>(), 1.0e-6*eta(j));
+
+  auto const & sys{ocp->system()};
+  for (Integer k{1}; k <= n; ++k) {
+    SCOPED_TRACE("node " + std::to_string(k));
+    Real const t_k{k*h};
+    Vector4 const x_k{nlp.x(z, k)};
+    Matrix24 const H{sys->Jh_x(x_k, t_k)};
+    Matrix24 const G{(H*H.transpose()).inverse()*H};
+    Matrix4 const P{Matrix4::Identity() - H.transpose()*G};
+    Matrix4 const S_k{sys->Hh_x_x(x_k, t_k, nlp.mu(z, k-1))};
+    Vector4 const Jq_eta{ocp->state_constraints_jacobian(x_k, t_k).transpose()*m.state.col(k)};
+    Vector4 const p_minus{m.costate.col(k)}, p_plus{m.costate_right.col(k)};
+    Eigen::Vector2d const lambda_h{m.invariants.col(k-1)};
+
+    // The left limit is tangent; the right limit is the costate propagated backward by the next
+    // interval (or the transversality value at T)
+    EXPECT_LT((H*p_minus).norm(), 1.0e-12*p_minus.norm());
+    Vector4 p_back;
+    if (k < n) {
+      Vector1 const u_k{nlp.u(z, k)};
+      auto const K_k{nlp.K(z, k)};
+      p_back = m.costate.col(k+1);
+      for (Integer i{0}; i < S; ++i) {
+        Vector4 const x_i{x_k + K_k*tableau.A.row(i).transpose()};
+        Real const t_i{t_k + tableau.c(i)*h}, w_i{h*tableau.b(i)};
+        p_back += sys->JF_x(x_i, K_k.col(i)/h, u_k, t_i).transpose()*(w_i*m.dynamics.col(k*S + i));
+        p_back += w_i*ocp->lagrange_gradient(x_i, u_k, t_i).head<4>();
+      }
+      EXPECT_LT((G*p_plus).norm(), 50.0*h); // the normal part of the right limit is O(h)
+    } else {
+      Eigen::MatrixXd const Jb{ocp->boundary_conditions_jacobian(nlp.x(z, 0), x_k)};
+      p_back = Jb.rightCols(4).transpose()*result.lambda.segment(nlp.boundary_row(), ocp->boundary_conditions_number());
+    }
+    EXPECT_LT((p_plus - p_back).norm(), 1.0e-10*p_plus.norm());
+
+    // Tangential and normal parts of the stationarity (the curvature term S_k is O(h^6))
+    EXPECT_LT((S_k*p_minus).norm(), 1.0e-6);
+    EXPECT_LT((P*(p_plus - p_minus) + P*Jq_eta).norm(), 1.0e-6);
+    EXPECT_LT((lambda_h + G*Jq_eta + G*p_plus).norm(), 1.0e-6);
+
+    // Reduced coordinates: X^T p is the costate of the angle ODE (X^T H^T = 0, so the normal parts
+    // drop), and it jumps by the tangential gradient cos(theta) eta
+    Real const theta{std::atan2(x_k(X), -x_k(Y))};
+    Real const omega{x_k(VX)*std::cos(theta) + x_k(VY)*std::sin(theta)};
+    Matrix24 Xt;
+    Xt << std::cos(theta), std::sin(theta), -omega*std::sin(theta), omega*std::cos(theta),
+          0.0,             0.0,             std::cos(theta),        std::sin(theta);
+    EXPECT_LT((Xt*H.transpose()).norm(), 1.0e-12);
+    EXPECT_LT((Xt*p_minus - m_angle.costate.col(k)).norm(), 1.0e-6*p_minus.norm());
+    EXPECT_LT((Xt*(p_plus - p_minus) + Vector2(std::cos(theta)*eta(k), 0.0)).norm(), 1.0e-6);
+    if (k < n) {EXPECT_LT((Xt*p_plus - m_angle.costate_right.col(k)).norm(), 1.0e-6*p_plus.norm());}
+
+    // At the contact node, the normal part of the mass is absorbed by the invariants multipliers,
+    // which elsewhere are O(h)
+    if (k == j) {
+      Vector4 const normal{(Matrix4::Identity() - P)*Jq_eta};
+      EXPECT_GT(normal.norm(), 10.0); // 13.6, against |P Jq^T eta| = 31.1
+      EXPECT_LT((H.transpose()*lambda_h + normal).norm(), 0.1*normal.norm());
+    } else if (k < n) {
+      EXPECT_LT(lambda_h.norm(), 50.0*h);
+    }
+  }
+}
+
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();
