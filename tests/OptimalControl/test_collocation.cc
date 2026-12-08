@@ -45,21 +45,22 @@ MatrixX fd(Function && g, VectorX const & z, Real const delta = 1.0e-6)
 Real rel_error(MatrixX const & a, MatrixX const & b) {return (a - b).norm() / std::max(Real(1.0), b.norm());}
 
 // Check sizes, sparsity patterns, and first/second derivatives of the transcription at a random point.
-template <Integer S, Integer N, Integer U, Integer M = 0, typename Problem>
+template <Integer S, Integer N, Integer U, Integer M = 0, Integer NP = 0, typename Problem>
 void check_transcription(std::shared_ptr<Problem> problem, Tableau<Real, S> const & tableau,
   Integer const intervals, Real const tol, bool const stage_path = false, bool const sparsity = false,
   bool const nodes = true)
 {
-  std::shared_ptr<OptimalControlProblem<Real, N, U, M>> const ocp{problem};
+  std::shared_ptr<OptimalControlProblem<Real, N, U, M, NP>> const ocp{problem};
   SCOPED_TRACE(ocp->name() + " with " + tableau.name + (stage_path ? " (stage path)" : "") +
     (nodes ? "" : " (not at the nodes)") + (sparsity ? " (sparse)" : ""));
-  Collocation<Real, S, N, U, M> nlp(ocp, tableau, intervals);
+  Collocation<Real, S, N, U, M, NP> nlp(ocp, tableau, intervals);
   if (sparsity) {nlp.enable_sparsity();}
   if (stage_path) {nlp.enable_stage_path(true, nodes);}
   if (!nodes) {EXPECT_TRUE(nlp.node_path_rows().empty());}
 
   Integer const nz{nlp.variables_number()}, nc{nlp.constraints_number()};
-  EXPECT_EQ(nz, intervals*(N + N*S + U) + N + intervals*M);
+  EXPECT_EQ(nz, intervals*(N + N*S + U) + N + intervals*M + NP);
+  EXPECT_EQ(nlp.p_index() + NP, nz);
   EXPECT_EQ(nc, intervals*(N*S + N) + ocp->boundary_conditions_number() +
     (intervals + 1)*(static_cast<Integer>(nlp.node_path_rows().size()) + ocp->state_constraints_number()) +
     (stage_path ? intervals*S*static_cast<Integer>(nlp.stage_path_rows().size()) : 0) + intervals*M);
@@ -599,6 +600,182 @@ TEST(Collocation, Bounds) {
   }
   EXPECT_EQ(c_l.head(nlp.path_row(0)).norm(), 0.0);
   EXPECT_EQ(c_u.head(nlp.path_row(0)).norm(), 0.0);
+}
+
+/*\
+ |  Static parameters
+\*/
+
+TEST(Collocation, ParametersDerivatives) {
+  // Two parameters entering the dynamics, the costs, the boundary conditions, the path constraints
+  // (at the nodes, at the stage points as well, or there only) and the pure state constraints: the
+  // border of the Jacobian and of the Hessian, dense and with the structural patterns
+  using Problem = ParametricOCP<2, 1, 0>;
+  auto const ocp{std::make_shared<Problem>(std::make_shared<WithStateConstraints<VanDerPolOCP>>(1.0))};
+  for (bool const sparse : {false, true}) {
+    check_transcription<3, 2, 1, 0, 2>(ocp, RadauIIA5Tableau<Real>(), 3, 1.0e-6, false, sparse);
+    check_transcription<3, 2, 1, 0, 2>(ocp, RadauIIA5Tableau<Real>(), 3, 1.0e-6, true, sparse);
+    check_transcription<3, 2, 1, 0, 2>(ocp, RadauIIA5Tableau<Real>(), 3, 1.0e-6, true, sparse, false);
+    check_transcription<2, 2, 1, 0, 2>(ocp, GaussLegendre4Tableau<Real>(), 4, 1.0e-6, true, sparse, false);
+    check_transcription<4, 2, 1, 0, 2>(ocp, RK4Tableau<Real>(), 3, 1.0e-6, false, sparse);
+  }
+}
+
+TEST(Collocation, ParametersWithInvariants) {
+  // The same on the pendulum with invariants (projected at the nodes), a mixed constraint at the
+  // stage points and pure state constraints at the nodes: the rows of the invariants do not depend
+  // on the parameters, the other rows do
+  using Base = WithStateConstraints<PendulumWithMixedPath<PendulumSwingUpOCP<PendulumIndex1<2>>>>;
+  auto const ocp{std::make_shared<ParametricOCP<5, 1, 2>>(std::make_shared<Base>(2.0))};
+  for (bool const sparse : {false, true}) {
+    check_transcription<3, 5, 1, 2, 2>(ocp, RadauIIA5Tableau<Real>(), 3, 1.0e-5, false, sparse);
+    check_transcription<3, 5, 1, 2, 2>(ocp, RadauIIA5Tableau<Real>(), 3, 1.0e-5, true, sparse);
+    check_transcription<3, 5, 1, 2, 2>(ocp, RadauIIA5Tableau<Real>(), 3, 1.0e-5, true, sparse, false);
+  }
+}
+
+TEST(Collocation, ParametersLayout) {
+  // The parameters are the last variables, with their bounds, nominal magnitudes and guess, and enter
+  // the rows through the parametric functions of the problem
+  using Problem = ParametricOCP<2, 1, 0>;
+  auto const base{std::make_shared<WithStateConstraints<VanDerPolOCP>>(1.0)};
+  auto const ocp{std::make_shared<Problem>(base)};
+  ocp->p_bounds(Eigen::Vector2d(-1.0, 0.5), Eigen::Vector2d(2.0, INFTY));
+  ocp->nominal(Eigen::Vector2d::Ones(), Eigen::Vector<Real, 1>::Ones(), Eigen::Vector2d(4.0, 0.25));
+  RadauIIA5Tableau<Real> const tableau;
+  Integer const n{4};
+  Collocation<Real, 3, 2, 1, 0, 2> nlp(ocp, tableau, n);
+  Collocation<Real, 3, 2, 1> nlp_base(base, tableau, n);
+  EXPECT_EQ(nlp.variables_number(), nlp_base.variables_number() + 2);
+  EXPECT_EQ(nlp.constraints_number(), nlp_base.constraints_number());
+  EXPECT_EQ(nlp.p_index(), nlp_base.variables_number());
+  EXPECT_EQ(Problem::parameters_number(), 2);
+
+  // Bounds and scaling
+  VectorX z_l, z_u, c_l, c_u;
+  nlp.bounds(z_l, z_u, c_l, c_u);
+  EXPECT_EQ(z_l.tail(2), Eigen::Vector2d(-1.0, 0.5));
+  EXPECT_EQ(z_u(nlp.p_index()), 2.0);
+  EXPECT_TRUE(std::isinf(z_u(nlp.p_index() + 1)));
+  EXPECT_FALSE(nlp.scaled()); // not enabled
+  nlp.enable_scaling();
+  EXPECT_TRUE(nlp.scaled());  // the nominal magnitudes of the parameters only differ from one
+  VectorX z_s, c_s;
+  nlp.scaling(z_s, c_s);
+  EXPECT_EQ(z_s.tail(2), Eigen::Vector2d(0.25, 4.0));
+  EXPECT_EQ(z_s.head(nlp.p_index()), VectorX::Ones(nlp.p_index()));
+
+  // Guess: the overloads without the parameters keep their guess
+  Eigen::Vector2d const p_guess(0.3, 0.7);
+  auto const x_guess = [] (Real t) {return Eigen::Vector2d(t, 1.0 - t);};
+  auto const u_guess = [] (Real) {return Eigen::Vector<Real, 1>(0.2);};
+  EXPECT_EQ(nlp.p(nlp.guess()), Eigen::Vector2d::Zero());
+  nlp.guess(x_guess, u_guess, p_guess);
+  EXPECT_EQ(nlp.p(nlp.guess()), p_guess);
+  nlp.guess(x_guess, u_guess);
+  EXPECT_EQ(nlp.p(nlp.guess()), p_guess);
+  ASSERT_TRUE(nlp.simulate_guess(Eigen::Vector2d(1.0, 0.0), u_guess, Eigen::Vector2d(-0.2, 0.4)));
+  EXPECT_EQ(nlp.p(nlp.guess()), Eigen::Vector2d(-0.2, 0.4));
+  EXPECT_LT(nlp.constraints(nlp.guess()).head(n*(2*3 + 2)).lpNorm<Eigen::Infinity>(), 1.0e-11);
+
+  // Rows at a random point, with the parameters of the variables
+  std::srand(17);
+  VectorX const z{VectorX::Random(nlp.variables_number())};
+  Eigen::Vector2d const p{nlp.p(z)};
+  VectorX const c{nlp.constraints(z)};
+  Real const h{(ocp->t_end() - ocp->t_ini())/n};
+  for (Integer k{0}; k < n; ++k) {
+    Eigen::Vector2d const x_k{nlp.x(z, k)};
+    Eigen::Vector<Real, 1> const u_k{nlp.u(z, k)};
+    auto const K_k{nlp.K(z, k)};
+    for (Integer i{0}; i < 3; ++i) {
+      Eigen::Vector2d const x_i{x_k + K_k*tableau.A.row(i).transpose()};
+      Real const t_i{(k + tableau.c(i))*h};
+      EXPECT_LT((c.segment<2>(nlp.stage_row(k, i)) - ocp->parametric_dae(x_i, K_k.col(i)/h, u_k, p, t_i)).norm(), 1.0e-14);
+    }
+    EXPECT_NEAR(c(nlp.path_row(k)), ocp->parametric_path_constraints(x_k, u_k, p, k*h)(0), 1.0e-14);
+    EXPECT_LT((c.segment<2>(nlp.state_row(k)) - ocp->parametric_state_constraints(x_k, p, k*h)).norm(), 1.0e-14);
+  }
+  EXPECT_LT((c.segment<2>(nlp.boundary_row()) - ocp->parametric_boundary_conditions(nlp.x(z, 0), nlp.x(z, n), p)).norm(), 1.0e-14);
+
+  // The multipliers of the boundary conditions and of the bounds on the parameters
+  VectorX const lambda{VectorX::Random(nlp.constraints_number())};
+  VectorX const z_lower{VectorX::Random(nlp.variables_number())}, z_upper{VectorX::Random(nlp.variables_number())};
+  auto const m{nlp.multipliers(lambda)};
+  EXPECT_EQ(m.boundary, lambda.segment(nlp.boundary_row(), 2));
+  EXPECT_TRUE(m.parameters.hasNaN());
+  auto const m_bounds{nlp.multipliers(lambda, z_lower, z_upper)};
+  EXPECT_EQ(m_bounds.parameters, Eigen::Vector2d(z_upper.tail(2) - z_lower.tail(2)));
+}
+
+TEST(Collocation, ParametersDefaults) {
+  // With parameters, the derivatives of the parametric functions default to finite differences of
+  // their values (here the exact values of ParametricOCP, against its exact derivatives)
+  using Problem = ParametricOCP<2, 1, 0>;
+  using Defaults = OptimalControlProblem<Real, 2, 1, 0, 2>;
+  Problem const ocp(std::make_shared<WithStateConstraints<VanDerPolOCP>>(1.0));
+  std::srand(19);
+  Eigen::Vector2d const x{Eigen::Vector2d::Random()}, y{Eigen::Vector2d::Random()}, p{Eigen::Vector2d::Random()};
+  Eigen::Vector<Real, 1> const u(0.4);
+  VectorX const l_b{VectorX::Random(2)}, l_g{VectorX::Random(1)}, l_q{VectorX::Random(2)};
+  Eigen::Vector2d const l_f{Eigen::Vector2d::Random()};
+  Real const t{0.3};
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_dae_jacobian(x, y, u, p, t), ocp.parametric_dae_jacobian(x, y, u, p, t)), 1.0e-8);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_dae_hessian(x, y, u, p, t, l_f), ocp.parametric_dae_hessian(x, y, u, p, t, l_f)), 1.0e-6);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_mayer_gradient(x, y, p), ocp.parametric_mayer_gradient(x, y, p)), 1.0e-8);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_mayer_hessian(x, y, p), ocp.parametric_mayer_hessian(x, y, p)), 1.0e-6);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_lagrange_gradient(x, u, p, t), ocp.parametric_lagrange_gradient(x, u, p, t)), 1.0e-8);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_lagrange_hessian(x, u, p, t), ocp.parametric_lagrange_hessian(x, u, p, t)), 1.0e-6);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_boundary_conditions_jacobian(x, y, p), ocp.parametric_boundary_conditions_jacobian(x, y, p)), 1.0e-8);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_boundary_conditions_hessian(x, y, p, l_b), ocp.parametric_boundary_conditions_hessian(x, y, p, l_b)), 1.0e-6);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_path_constraints_jacobian(x, u, p, t), ocp.parametric_path_constraints_jacobian(x, u, p, t)), 1.0e-8);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_path_constraints_hessian(x, u, p, t, l_g), ocp.parametric_path_constraints_hessian(x, u, p, t, l_g)), 1.0e-6);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_state_constraints_jacobian(x, p, t), ocp.parametric_state_constraints_jacobian(x, p, t)), 1.0e-8);
+  EXPECT_LT(rel_error(ocp.Defaults::parametric_state_constraints_hessian(x, p, t, l_q), ocp.parametric_state_constraints_hessian(x, p, t, l_q)), 1.0e-6);
+
+  // The values default to the functions without the parameters (which then do not enter)
+  struct WithoutParameters : public Defaults
+  {
+    WithoutParameters() : Defaults("WithoutParameters", std::make_shared<VanDerPol>(), 0.0, 1.0) {}
+    Real lagrange(VectorF const & x, VectorU const & u, Real t) const override {return x(0)*u(0) + t;}
+    Integer state_constraints_number() const override {return 1;}
+    VectorX state_constraints(VectorF const & x, Real) const override {return VectorX::Constant(1, x(1)*x(1));}
+  } const free;
+  EXPECT_EQ(free.parametric_lagrange(x, u, p, t), free.lagrange(x, u, t));
+  EXPECT_EQ(free.parametric_lagrange(x, u, Eigen::Vector2d::Zero(), t), free.lagrange(x, u, t));
+  EXPECT_EQ(free.parametric_state_constraints(x, p, t), free.state_constraints(x, t));
+  EXPECT_EQ(free.parametric_dae(x, y, u, p, t), free.system()->F(x, y, u, t));
+  EXPECT_LT(free.parametric_lagrange_gradient(x, u, p, t).tail<2>().norm(), 1.0e-10); // p does not enter
+}
+
+TEST(Collocation, WithoutParametersForwards) {
+  // Without parameters, the parametric functions are exactly the functions without them and the
+  // derivatives of the system, so that the transcription of a problem is unchanged
+  VanDerPolOCP const ocp(1.0);
+  auto const & sys{*ocp.system()};
+  Eigen::Vector2d const x(0.3, -0.7), y(1.1, 0.2), l(0.6, -1.4);
+  Eigen::Vector<Real, 1> const u(0.4);
+  Eigen::Vector<Real, 0> const p;
+  VectorX const l_b{{1.3, -0.8}}, l_g{{0.5}};
+  Eigen::Matrix<Real, 2, 5> J;
+  J << sys.JF_x(x, y, u, 0.2), sys.JF_x_dot(x, y, u, 0.2), sys.JF_u(x, y, u, 0.2);
+  EXPECT_EQ(ocp.parametric_dae(x, y, u, p, 0.2), sys.F(x, y, u, 0.2));
+  EXPECT_EQ(ocp.parametric_dae_jacobian(x, y, u, p, 0.2), J);
+  Eigen::Matrix<Real, 5, 5> const W{ocp.parametric_dae_hessian(x, y, u, p, 0.2, l)};
+  EXPECT_EQ(W.topLeftCorner(2, 2), sys.HF_x_x(x, y, u, 0.2, l));
+  EXPECT_EQ(W.block(0, 4, 2, 1), sys.HF_x_u(x, y, u, 0.2, l));
+  EXPECT_EQ(ocp.parametric_mayer(x, y, p), ocp.mayer(x, y));
+  EXPECT_EQ(ocp.parametric_mayer_gradient(x, y, p), ocp.mayer_gradient(x, y));
+  EXPECT_EQ(ocp.parametric_mayer_hessian(x, y, p), ocp.mayer_hessian(x, y));
+  EXPECT_EQ(ocp.parametric_lagrange_gradient(x, u, p, 0.2), ocp.lagrange_gradient(x, u, 0.2));
+  EXPECT_EQ(ocp.parametric_lagrange_hessian(x, u, p, 0.2), ocp.lagrange_hessian(x, u, 0.2));
+  EXPECT_EQ(ocp.parametric_boundary_conditions(x, y, p), ocp.boundary_conditions(x, y));
+  EXPECT_EQ(ocp.parametric_boundary_conditions_jacobian(x, y, p), ocp.boundary_conditions_jacobian(x, y));
+  EXPECT_EQ(ocp.parametric_boundary_conditions_hessian(x, y, p, l_b), ocp.boundary_conditions_hessian(x, y, l_b));
+  EXPECT_EQ(ocp.parametric_path_constraints(x, u, p, 0.2), ocp.path_constraints(x, u, 0.2));
+  EXPECT_EQ(ocp.parametric_path_constraints_jacobian(x, u, p, 0.2), ocp.path_constraints_jacobian(x, u, 0.2));
+  EXPECT_EQ(ocp.parametric_path_constraints_hessian(x, u, p, 0.2, l_g), ocp.path_constraints_hessian(x, u, 0.2, l_g));
+  EXPECT_EQ(VanDerPolOCP::parameters_number(), 0);
 }
 
 int main(int argc, char **argv) {

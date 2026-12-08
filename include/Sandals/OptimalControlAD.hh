@@ -45,7 +45,21 @@ namespace Sandals
   * \endcode
   *
   * with arguments of type Eigen::Vector<T, ...> and T for the time. The optional terms default to
-  * absent. Each function is recorded once by CppAD (at the first use), and all the first and second
+  * absent. With static parameters (\f$ N_p > 0 \f$, see Sandals::OptimalControlProblem), every term
+  * but the invariants may also take them, as a ParameterVector<T> argument before the time (after the
+  * final states for the boundary terms):
+  *
+  * \code
+  * template <typename T> Eigen::Vector<T, N> dae(x, x_dot, u, p, t) const;   // F(x, x', u, p, t)
+  * template <typename T> T running_cost(x, u, p, t) const;                   // L(x, u, p, t)
+  * template <typename T> T terminal_cost(x_ini, x_end, p) const;             // phi(x_ini, x_end, p)
+  * template <typename T> Eigen::Vector<T, NB> boundary(x_ini, x_end, p) const;
+  * template <typename T> Eigen::Vector<T, NG> path(x, u, p, t) const;
+  * template <typename T> Eigen::Vector<T, NQ> state(x, p, t) const;
+  * \endcode
+  *
+  * A term written without the parameters does not depend on them. Every term is recorded with the
+  * parameters among its inputs, so that its derivatives in them come from the same tape. Each function is recorded once by CppAD (at the first use), and all the first and second
   * derivatives needed by the solvers (and the third derivatives of the invariants) are computed
   * exactly. Math functions must be called unqualified (e.g., `sin(x)`, not `std::sin(x)`), so that the
   * CppAD overloads are found, and data-dependent branches must use CppAD::CondExp.
@@ -60,12 +74,14 @@ namespace Sandals
   * \tparam NG The number of path constraints.
   * \tparam NQ The number of pure state constraints (see
   * Sandals::OptimalControlProblem::state_constraints_number()).
+  * \tparam NP The number of static parameters (see Sandals::OptimalControlProblem).
   */
-  template <typename Derived, Integer N, Integer U, Integer M = 0, Integer NB = 0, Integer NG = 0, Integer NQ = 0>
-  class OptimalControlProblemAD : public OptimalControlProblem<double, N, U, M>
+  template <typename Derived, Integer N, Integer U, Integer M = 0, Integer NB = 0, Integer NG = 0, Integer NQ = 0,
+    Integer NP = 0>
+  class OptimalControlProblemAD : public OptimalControlProblem<double, N, U, M, NP>
   {
   public:
-    using Base    = OptimalControlProblem<double, N, U, M>; /**< Optimal control problem interface. */
+    using Base    = OptimalControlProblem<double, N, U, M, NP>; /**< Optimal control problem interface. */
     using AD      = CppAD::AD<double>;                       /**< AD scalar type. */
     using VectorX = Eigen::Vector<double, Eigen::Dynamic>;   /**< Dynamic vector type. */
     using MatrixX = Eigen::Matrix<double, Eigen::Dynamic, Eigen::Dynamic>; /**< Dynamic matrix type. */
@@ -76,6 +92,14 @@ namespace Sandals
     using typename Base::VectorP;
     using typename Base::MatrixP;
     using typename Base::MatrixF;
+    using typename Base::VectorPar;
+    using typename Base::VectorBP;
+    using typename Base::MatrixBP;
+    using typename Base::VectorPP;
+    using typename Base::MatrixPP;
+    using typename Base::MatrixQP;
+    using typename Base::MatrixJW;
+    using typename Base::MatrixW;
 
     template <typename T> using StateVector    = Eigen::Vector<T, N>;  /**< States of scalar type T. */
     template <typename T> using ControlVector  = Eigen::Vector<T, U>;  /**< Controls of scalar type T. */
@@ -83,6 +107,7 @@ namespace Sandals
     template <typename T> using BoundaryVector = Eigen::Vector<T, NB>; /**< Boundary conditions of scalar type T. */
     template <typename T> using PathVector     = Eigen::Vector<T, NG>; /**< Path constraints of scalar type T. */
     template <typename T> using StateConstraintVector = Eigen::Vector<T, NQ>; /**< Pure state constraints of scalar type T. */
+    template <typename T> using ParameterVector = Eigen::Vector<T, NP>; /**< Static parameters of scalar type T. */
 
     /*\
      |  Default (absent) optional terms, hidden by the derived class when defined
@@ -113,14 +138,14 @@ namespace Sandals
     /** The recorded model functions. */
     struct Tapes
     {
-      Tape dae;            // [x, x', u, t]  -> F
-      Tape invariants;     // [x, t]         -> h
-      Tape curvature;      // [x, t, mu, w]  -> mu^T Jh_x(x, t) w (for the third derivatives of h)
-      Tape running_cost;   // [x, u, t]      -> L
-      Tape terminal_cost;  // [x_ini, x_end] -> phi
-      Tape boundary;       // [x_ini, x_end] -> b
-      Tape path;           // [x, u, t]      -> g
-      Tape state;          // [x, t]         -> q
+      Tape dae;            // [x, x', u, p, t]  -> F
+      Tape invariants;     // [x, t]            -> h
+      Tape curvature;      // [x, t, mu, w]     -> mu^T Jh_x(x, t) w (for the third derivatives of h)
+      Tape running_cost;   // [x, u, p, t]      -> L
+      Tape terminal_cost;  // [x_ini, x_end, p] -> phi
+      Tape boundary;       // [x_ini, x_end, p] -> b
+      Tape path;           // [x, u, p, t]      -> g
+      Tape state;          // [x, p, t]         -> q
     };
 
     mutable std::unique_ptr<Tapes> m_tapes; /**< Recorded model (at the first use). */
@@ -145,34 +170,34 @@ namespace Sandals
 
     using typename Base::MatrixXb;
 
-    MatrixXb dae_jacobian_pattern() const override {return this->tapes().dae.jacobian_pattern().leftCols(2*N + U);}
+    MatrixXb dae_jacobian_pattern() const override {return this->tapes().dae.jacobian_pattern().leftCols(2*N + U + NP);}
 
-    MatrixXb dae_hessian_pattern() const override {return this->tapes().dae.hessian_pattern().topLeftCorner(2*N + U, 2*N + U);}
+    MatrixXb dae_hessian_pattern() const override {return this->tapes().dae.hessian_pattern().topLeftCorner(2*N + U + NP, 2*N + U + NP);}
 
-    MatrixXb lagrange_hessian_pattern() const override {return this->tapes().running_cost.hessian_pattern().topLeftCorner(N + U, N + U);}
+    MatrixXb lagrange_hessian_pattern() const override {return this->tapes().running_cost.hessian_pattern().topLeftCorner(N + U + NP, N + U + NP);}
 
     MatrixXb path_jacobian_pattern() const override
     {
-      if constexpr (NG == 0) {return MatrixXb(0, N + U);}
-      else {return this->tapes().path.jacobian_pattern().leftCols(N + U);}
+      if constexpr (NG == 0) {return MatrixXb(0, N + U + NP);}
+      else {return this->tapes().path.jacobian_pattern().leftCols(N + U + NP);}
     }
 
     MatrixXb path_hessian_pattern() const override
     {
-      if constexpr (NG == 0) {return MatrixXb::Constant(N + U, N + U, false);}
-      else {return this->tapes().path.hessian_pattern().topLeftCorner(N + U, N + U);}
+      if constexpr (NG == 0) {return MatrixXb::Constant(N + U + NP, N + U + NP, false);}
+      else {return this->tapes().path.hessian_pattern().topLeftCorner(N + U + NP, N + U + NP);}
     }
 
     MatrixXb state_jacobian_pattern() const override
     {
-      if constexpr (NQ == 0) {return MatrixXb(0, N);}
-      else {return this->tapes().state.jacobian_pattern().leftCols(N);}
+      if constexpr (NQ == 0) {return MatrixXb(0, N + NP);}
+      else {return this->tapes().state.jacobian_pattern().leftCols(N + NP);}
     }
 
     MatrixXb state_hessian_pattern() const override
     {
-      if constexpr (NQ == 0) {return MatrixXb::Constant(N, N, false);}
-      else {return this->tapes().state.hessian_pattern().topLeftCorner(N, N);}
+      if constexpr (NQ == 0) {return MatrixXb::Constant(N + NP, N + NP, false);}
+      else {return this->tapes().state.hessian_pattern().topLeftCorner(N + NP, N + NP);}
     }
 
     MatrixXb invariants_jacobian_pattern() const override
@@ -183,14 +208,14 @@ namespace Sandals
 
     MatrixXb boundary_jacobian_pattern() const override
     {
-      if constexpr (NB == 0) {return MatrixXb(0, 2*N);}
-      else {return this->tapes().boundary.jacobian_pattern().leftCols(2*N);}
+      if constexpr (NB == 0) {return MatrixXb(0, 2*N + NP);}
+      else {return this->tapes().boundary.jacobian_pattern().leftCols(2*N + NP);}
     }
 
     MatrixXb boundary_hessian_pattern() const override
     {
-      MatrixXb H{this->tapes().terminal_cost.hessian_pattern().topLeftCorner(2*N, 2*N)};
-      if constexpr (NB > 0) {H = H.array() || this->tapes().boundary.hessian_pattern().topLeftCorner(2*N, 2*N).array();}
+      MatrixXb H{this->tapes().terminal_cost.hessian_pattern().topLeftCorner(2*N + NP, 2*N + NP)};
+      if constexpr (NB > 0) {H = H.array() || this->tapes().boundary.hessian_pattern().topLeftCorner(2*N + NP, 2*N + NP).array();}
       return H;
     }
 
@@ -206,77 +231,167 @@ namespace Sandals
     }
 
     /*\
-     |  Optimal control problem interface
+     |  Optimal control problem interface: the parametric functions, from the recorded model
     \*/
 
-    double mayer(VectorF const & x_ini, VectorF const & x_end) const override
-    {return this->tapes().terminal_cost.value(join(x_ini, x_end))(0);}
+    VectorF parametric_dae(VectorF const & x, VectorF const & x_dot, VectorU const & u, VectorPar const & p,
+      double const t) const override
+    {return this->tapes().dae.value(join(x, x_dot, u, p, t));}
 
-    VectorB mayer_gradient(VectorF const & x_ini, VectorF const & x_end) const override
-    {return this->tapes().terminal_cost.jacobian(join(x_ini, x_end)).transpose();}
+    MatrixJW parametric_dae_jacobian(VectorF const & x, VectorF const & x_dot, VectorU const & u,
+      VectorPar const & p, double const t) const override
+    {return this->tapes().dae.jacobian(join(x, x_dot, u, p, t)).template leftCols<2*N + U + NP>();}
 
-    MatrixB mayer_hessian(VectorF const & x_ini, VectorF const & x_end) const override
-    {return this->tapes().terminal_cost.hessian(join(x_ini, x_end), VectorX::Ones(1));}
+    MatrixW parametric_dae_hessian(VectorF const & x, VectorF const & x_dot, VectorU const & u,
+      VectorPar const & p, double const t, VectorF const & lambda) const override
+    {return this->tapes().dae.hessian(join(x, x_dot, u, p, t), lambda).template topLeftCorner<2*N + U + NP, 2*N + U + NP>();}
 
-    double lagrange(VectorF const & x, VectorU const & u, double const t) const override
-    {return this->tapes().running_cost.value(join(x, u, t))(0);}
+    double parametric_mayer(VectorF const & x_ini, VectorF const & x_end, VectorPar const & p) const override
+    {return this->tapes().terminal_cost.value(join(x_ini, x_end, p))(0);}
 
-    VectorP lagrange_gradient(VectorF const & x, VectorU const & u, double const t) const override
-    {return this->tapes().running_cost.jacobian(join(x, u, t)).transpose().template topRows<N+U>();}
+    VectorBP parametric_mayer_gradient(VectorF const & x_ini, VectorF const & x_end, VectorPar const & p) const override
+    {return this->tapes().terminal_cost.jacobian(join(x_ini, x_end, p)).transpose();}
 
-    MatrixP lagrange_hessian(VectorF const & x, VectorU const & u, double const t) const override
-    {return this->tapes().running_cost.hessian(join(x, u, t), VectorX::Ones(1)).template topLeftCorner<N+U, N+U>();}
+    MatrixBP parametric_mayer_hessian(VectorF const & x_ini, VectorF const & x_end, VectorPar const & p) const override
+    {return this->tapes().terminal_cost.hessian(join(x_ini, x_end, p), VectorX::Ones(1));}
+
+    double parametric_lagrange(VectorF const & x, VectorU const & u, VectorPar const & p, double const t) const override
+    {return this->tapes().running_cost.value(join(x, u, p, t))(0);}
+
+    VectorPP parametric_lagrange_gradient(VectorF const & x, VectorU const & u, VectorPar const & p, double const t) const override
+    {return this->tapes().running_cost.jacobian(join(x, u, p, t)).transpose().template topRows<N + U + NP>();}
+
+    MatrixPP parametric_lagrange_hessian(VectorF const & x, VectorU const & u, VectorPar const & p, double const t) const override
+    {return this->tapes().running_cost.hessian(join(x, u, p, t), VectorX::Ones(1)).template topLeftCorner<N + U + NP, N + U + NP>();}
 
     Integer boundary_conditions_number() const override {return NB;}
 
-    VectorX boundary_conditions(VectorF const & x_ini, VectorF const & x_end) const override
+    VectorX parametric_boundary_conditions(VectorF const & x_ini, VectorF const & x_end, VectorPar const & p) const override
     {
       if constexpr (NB == 0) {return VectorX(0);}
-      else {return this->tapes().boundary.value(join(x_ini, x_end));}
+      else {return this->tapes().boundary.value(join(x_ini, x_end, p));}
     }
 
-    MatrixX boundary_conditions_jacobian(VectorF const & x_ini, VectorF const & x_end) const override
-    {return this->tapes().boundary.jacobian(join(x_ini, x_end));}
+    MatrixX parametric_boundary_conditions_jacobian(VectorF const & x_ini, VectorF const & x_end, VectorPar const & p) const override
+    {
+      if constexpr (NB == 0) {return MatrixX(0, 2*N + NP);}
+      else {return this->tapes().boundary.jacobian(join(x_ini, x_end, p));}
+    }
 
-    MatrixB boundary_conditions_hessian(VectorF const & x_ini, VectorF const & x_end, VectorX const & lambda) const override
-    {return this->tapes().boundary.hessian(join(x_ini, x_end), lambda);}
+    MatrixBP parametric_boundary_conditions_hessian(VectorF const & x_ini, VectorF const & x_end, VectorPar const & p,
+      VectorX const & lambda) const override
+    {
+      if constexpr (NB == 0) {return MatrixBP::Zero();}
+      else {return this->tapes().boundary.hessian(join(x_ini, x_end, p), lambda);}
+    }
 
     Integer path_constraints_number() const override {return NG;}
 
-    VectorX path_constraints(VectorF const & x, VectorU const & u, double const t) const override
+    VectorX parametric_path_constraints(VectorF const & x, VectorU const & u, VectorPar const & p, double const t) const override
     {
       if constexpr (NG == 0) {return VectorX(0);}
-      else {return this->tapes().path.value(join(x, u, t));}
+      else {return this->tapes().path.value(join(x, u, p, t));}
     }
 
-    MatrixX path_constraints_jacobian(VectorF const & x, VectorU const & u, double const t) const override
-    {return this->tapes().path.jacobian(join(x, u, t)).leftCols(N+U);}
+    MatrixX parametric_path_constraints_jacobian(VectorF const & x, VectorU const & u, VectorPar const & p, double const t) const override
+    {
+      if constexpr (NG == 0) {return MatrixX(0, N + U + NP);}
+      else {return this->tapes().path.jacobian(join(x, u, p, t)).leftCols(N + U + NP);}
+    }
 
-    MatrixP path_constraints_hessian(VectorF const & x, VectorU const & u, double const t, VectorX const & lambda) const override
-    {return this->tapes().path.hessian(join(x, u, t), lambda).template topLeftCorner<N+U, N+U>();}
+    MatrixPP parametric_path_constraints_hessian(VectorF const & x, VectorU const & u, VectorPar const & p, double const t,
+      VectorX const & lambda) const override
+    {
+      if constexpr (NG == 0) {return MatrixPP::Zero();}
+      else {return this->tapes().path.hessian(join(x, u, p, t), lambda).template topLeftCorner<N + U + NP, N + U + NP>();}
+    }
 
     Integer state_constraints_number() const override {return NQ;}
 
-    VectorX state_constraints(VectorF const & x, double const t) const override
+    VectorX parametric_state_constraints(VectorF const & x, VectorPar const & p, double const t) const override
     {
       if constexpr (NQ == 0) {return VectorX(0);}
-      else {return this->tapes().state.value(join(x, t));}
+      else {return this->tapes().state.value(join(x, p, t));}
     }
+
+    MatrixX parametric_state_constraints_jacobian(VectorF const & x, VectorPar const & p, double const t) const override
+    {
+      if constexpr (NQ == 0) {return MatrixX(0, N + NP);}
+      else {return this->tapes().state.jacobian(join(x, p, t)).leftCols(N + NP);}
+    }
+
+    MatrixQP parametric_state_constraints_hessian(VectorF const & x, VectorPar const & p, double const t,
+      VectorX const & lambda) const override
+    {
+      if constexpr (NQ == 0) {return MatrixQP::Zero();}
+      else {return this->tapes().state.hessian(join(x, p, t), lambda).template topLeftCorner<N + NP, N + NP>();}
+    }
+
+    /*\
+     |  The functions without the parameters (e.g., for the transcriptions of problems without them)
+    \*/
+
+    double mayer(VectorF const & x_ini, VectorF const & x_end) const override
+    {return this->parametric_mayer(x_ini, x_end, this->no_parameters());}
+
+    VectorB mayer_gradient(VectorF const & x_ini, VectorF const & x_end) const override
+    {return this->parametric_mayer_gradient(x_ini, x_end, this->no_parameters()).template head<2*N>();}
+
+    MatrixB mayer_hessian(VectorF const & x_ini, VectorF const & x_end) const override
+    {return this->parametric_mayer_hessian(x_ini, x_end, this->no_parameters()).template topLeftCorner<2*N, 2*N>();}
+
+    double lagrange(VectorF const & x, VectorU const & u, double const t) const override
+    {return this->parametric_lagrange(x, u, this->no_parameters(), t);}
+
+    VectorP lagrange_gradient(VectorF const & x, VectorU const & u, double const t) const override
+    {return this->parametric_lagrange_gradient(x, u, this->no_parameters(), t).template head<N + U>();}
+
+    MatrixP lagrange_hessian(VectorF const & x, VectorU const & u, double const t) const override
+    {return this->parametric_lagrange_hessian(x, u, this->no_parameters(), t).template topLeftCorner<N + U, N + U>();}
+
+    VectorX boundary_conditions(VectorF const & x_ini, VectorF const & x_end) const override
+    {return this->parametric_boundary_conditions(x_ini, x_end, this->no_parameters());}
+
+    MatrixX boundary_conditions_jacobian(VectorF const & x_ini, VectorF const & x_end) const override
+    {return this->parametric_boundary_conditions_jacobian(x_ini, x_end, this->no_parameters()).leftCols(2*N);}
+
+    MatrixB boundary_conditions_hessian(VectorF const & x_ini, VectorF const & x_end, VectorX const & lambda) const override
+    {return this->parametric_boundary_conditions_hessian(x_ini, x_end, this->no_parameters(), lambda).template topLeftCorner<2*N, 2*N>();}
+
+    VectorX path_constraints(VectorF const & x, VectorU const & u, double const t) const override
+    {return this->parametric_path_constraints(x, u, this->no_parameters(), t);}
+
+    MatrixX path_constraints_jacobian(VectorF const & x, VectorU const & u, double const t) const override
+    {return this->parametric_path_constraints_jacobian(x, u, this->no_parameters(), t).leftCols(N + U);}
+
+    MatrixP path_constraints_hessian(VectorF const & x, VectorU const & u, double const t, VectorX const & lambda) const override
+    {return this->parametric_path_constraints_hessian(x, u, this->no_parameters(), t, lambda).template topLeftCorner<N + U, N + U>();}
+
+    VectorX state_constraints(VectorF const & x, double const t) const override
+    {return this->parametric_state_constraints(x, this->no_parameters(), t);}
 
     MatrixX state_constraints_jacobian(VectorF const & x, double const t) const override
-    {
-      if constexpr (NQ == 0) {return MatrixX(0, N);}
-      else {return this->tapes().state.jacobian(join(x, t)).leftCols(N);}
-    }
+    {return this->parametric_state_constraints_jacobian(x, this->no_parameters(), t).leftCols(N);}
 
     MatrixF state_constraints_hessian(VectorF const & x, double const t, VectorX const & lambda) const override
-    {
-      if constexpr (NQ == 0) {return MatrixF::Zero();}
-      else {return this->tapes().state.hessian(join(x, t), lambda).template topLeftCorner<N, N>();}
-    }
+    {return this->parametric_state_constraints_hessian(x, this->no_parameters(), t, lambda).template topLeftCorner<N, N>();}
 
   private:
     Derived const & derived() const {return static_cast<Derived const &>(*this);}
+
+    /**
+    * The parameters of the functions without them (and of the system): none. A problem with
+    * parameters is evaluated through the parametric functions only, which the transcriptions call;
+    * the functions without them have no value of the parameters to use.
+    */
+    VectorPar no_parameters() const
+    {
+      if constexpr (NP > 0) {
+        SANDALS_ERROR("Sandals::OptimalControlProblemAD: a problem with static parameters is evaluated by the "
+          "parametric functions (e.g., parametric_dae()), not by the functions without them or by its system.");
+      }
+      return VectorPar::Zero();
+    }
 
     /** Stack vectors and scalars into a single vector. */
     template <typename... Args>
@@ -302,38 +417,91 @@ namespace Sandals
       return *this->m_tapes;
     }
 
+    /*\
+     |  The terms of the model, with the parameters if the model takes them (and there are any)
+    \*/
+
+    template <typename T>
+    static StateVector<T> model_dae(Derived const & m, StateVector<T> const & x, StateVector<T> const & x_dot,
+      ControlVector<T> const & u, ParameterVector<T> const & p, T const & t)
+    {
+      if constexpr (NP > 0 && requires {m.template dae<T>(x, x_dot, u, p, t);}) {return m.template dae<T>(x, x_dot, u, p, t);}
+      else {return m.template dae<T>(x, x_dot, u, t);}
+    }
+
+    template <typename T>
+    static T model_running_cost(Derived const & m, StateVector<T> const & x, ControlVector<T> const & u,
+      ParameterVector<T> const & p, T const & t)
+    {
+      if constexpr (NP > 0 && requires {m.template running_cost<T>(x, u, p, t);}) {return m.template running_cost<T>(x, u, p, t);}
+      else {return m.template running_cost<T>(x, u, t);}
+    }
+
+    template <typename T>
+    static T model_terminal_cost(Derived const & m, StateVector<T> const & x_ini, StateVector<T> const & x_end,
+      ParameterVector<T> const & p)
+    {
+      if constexpr (NP > 0 && requires {m.template terminal_cost<T>(x_ini, x_end, p);}) {return m.template terminal_cost<T>(x_ini, x_end, p);}
+      else {return m.template terminal_cost<T>(x_ini, x_end);}
+    }
+
+    template <typename T>
+    static BoundaryVector<T> model_boundary(Derived const & m, StateVector<T> const & x_ini, StateVector<T> const & x_end,
+      ParameterVector<T> const & p)
+    {
+      if constexpr (NP > 0 && requires {m.template boundary<T>(x_ini, x_end, p);}) {return m.template boundary<T>(x_ini, x_end, p);}
+      else {return m.template boundary<T>(x_ini, x_end);}
+    }
+
+    template <typename T>
+    static PathVector<T> model_path(Derived const & m, StateVector<T> const & x, ControlVector<T> const & u,
+      ParameterVector<T> const & p, T const & t)
+    {
+      if constexpr (NP > 0 && requires {m.template path<T>(x, u, p, t);}) {return m.template path<T>(x, u, p, t);}
+      else {return m.template path<T>(x, u, t);}
+    }
+
+    template <typename T>
+    static StateConstraintVector<T> model_state(Derived const & m, StateVector<T> const & x, ParameterVector<T> const & p,
+      T const & t)
+    {
+      if constexpr (NP > 0 && requires {m.template state<T>(x, p, t);}) {return m.template state<T>(x, p, t);}
+      else {return m.template state<T>(x, t);}
+    }
+
     /** Record every model function of the derived class. */
     void record(Tapes & t) const
     {
       Derived const & model{this->derived()};
 
-      t.dae.record(2*N + U + 1, [&model] (std::vector<AD> const & v) {
-        return to_std_vector(model.template dae<AD>(segment<N>(v, 0), segment<N>(v, N), segment<U>(v, 2*N), v[2*N + U]));
+      t.dae.record(2*N + U + NP + 1, [&model] (std::vector<AD> const & v) {
+        return to_std_vector(model_dae(model, segment<N>(v, 0), segment<N>(v, N), segment<U>(v, 2*N),
+          segment<NP>(v, 2*N + U), v[2*N + U + NP]));
       });
 
-      t.running_cost.record(N + U + 1, [&model] (std::vector<AD> const & v) {
-        return std::vector<AD>{model.template running_cost<AD>(segment<N>(v, 0), segment<U>(v, N), v[N + U])};
+      t.running_cost.record(N + U + NP + 1, [&model] (std::vector<AD> const & v) {
+        return std::vector<AD>{model_running_cost(model, segment<N>(v, 0), segment<U>(v, N), segment<NP>(v, N + U), v[N + U + NP])};
       });
 
-      t.terminal_cost.record(2*N, [&model] (std::vector<AD> const & v) {
-        return std::vector<AD>{model.template terminal_cost<AD>(segment<N>(v, 0), segment<N>(v, N))};
+      t.terminal_cost.record(2*N + NP, [&model] (std::vector<AD> const & v) {
+        return std::vector<AD>{model_terminal_cost(model, segment<N>(v, 0), segment<N>(v, N), segment<NP>(v, 2*N))};
       });
 
       if constexpr (NB > 0) {
-        t.boundary.record(2*N, [&model] (std::vector<AD> const & v) {
-          return to_std_vector(model.template boundary<AD>(segment<N>(v, 0), segment<N>(v, N)));
+        t.boundary.record(2*N + NP, [&model] (std::vector<AD> const & v) {
+          return to_std_vector(model_boundary(model, segment<N>(v, 0), segment<N>(v, N), segment<NP>(v, 2*N)));
         });
       }
 
       if constexpr (NG > 0) {
-        t.path.record(N + U + 1, [&model] (std::vector<AD> const & v) {
-          return to_std_vector(model.template path<AD>(segment<N>(v, 0), segment<U>(v, N), v[N + U]));
+        t.path.record(N + U + NP + 1, [&model] (std::vector<AD> const & v) {
+          return to_std_vector(model_path(model, segment<N>(v, 0), segment<U>(v, N), segment<NP>(v, N + U), v[N + U + NP]));
         });
       }
 
       if constexpr (NQ > 0) {
-        t.state.record(N + 1, [&model] (std::vector<AD> const & v) {
-          return to_std_vector(model.template state<AD>(segment<N>(v, 0), v[N]));
+        t.state.record(N + NP + 1, [&model] (std::vector<AD> const & v) {
+          return to_std_vector(model_state(model, segment<N>(v, 0), segment<NP>(v, N), v[N + NP]));
         });
       }
 
@@ -378,8 +546,13 @@ namespace Sandals
    |  The controlled DAE system of an OptimalControlProblemAD
   \*/
 
-  template <typename Derived, Integer N, Integer U, Integer M, Integer NB, Integer NG, Integer NQ>
-  class OptimalControlProblemAD<Derived, N, U, M, NB, NG, NQ>::System : public Controlled<double, N, U, M>
+  /**
+  * The system of an OptimalControlProblemAD: the recorded DAE without parameters (a problem with
+  * parameters evaluates its dynamics by OptimalControlProblem::parametric_dae(), and uses its system
+  * for the invariants only).
+  */
+  template <typename Derived, Integer N, Integer U, Integer M, Integer NB, Integer NG, Integer NQ, Integer NP>
+  class OptimalControlProblemAD<Derived, N, U, M, NB, NG, NQ, NP>::System : public Controlled<double, N, U, M>
   {
     using Base = Controlled<double, N, U, M>;
     using typename Base::VectorF;
@@ -390,8 +563,8 @@ namespace Sandals
     using typename Base::MatrixUU;
     using typename Base::MatrixJH;
 
-    // Layout of the input of the DAE tape: [x, x', u, t]
-    static constexpr Integer X{0}, X_DOT{N}, CONTROLS{2*N}, TIME{2*N + U}, INPUTS{2*N + U + 1};
+    // Layout of the input of the DAE tape: [x, x', u, p, t]
+    static constexpr Integer X{0}, X_DOT{N}, CONTROLS{2*N}, INPUTS{2*N + U + NP + 1};
 
     OptimalControlProblemAD const & m_ocp; /**< The problem owning the recorded model. */
 
@@ -403,7 +576,7 @@ namespace Sandals
     System(OptimalControlProblemAD const & t_ocp) : Base("ControlledAD"), m_ocp(t_ocp) {}
 
     VectorF F(VectorF const & x, VectorF const & x_dot, VectorU const & u, double const t) const override
-    {return this->dae().value(join(x, x_dot, u, t));}
+    {return this->dae().value(join(x, x_dot, u, this->m_ocp.no_parameters(), t));}
 
     MatrixJF JF_x(VectorF const & x, VectorF const & x_dot, VectorU const & u, double const t) const override
     {return this->jacobian(x, x_dot, u, t).template middleCols<N>(X);}
@@ -461,7 +634,7 @@ namespace Sandals
 
     MatrixX const & jacobian(VectorF const & x, VectorF const & x_dot, VectorU const & u, double const t) const
     {
-      VectorX const input{join(x, x_dot, u, t)};
+      VectorX const input{join(x, x_dot, u, this->m_ocp.no_parameters(), t)};
       if (input.size() != this->m_jacobian_input.size() || input != this->m_jacobian_input) {
         this->m_jacobian = this->dae().jacobian(input);
         this->m_jacobian_input = input;
@@ -471,7 +644,7 @@ namespace Sandals
 
     MatrixX const & hessian(VectorF const & x, VectorF const & x_dot, VectorU const & u, double const t, VectorF const & l) const
     {
-      VectorX const input{join(x, x_dot, u, t, l)};
+      VectorX const input{join(x, x_dot, u, this->m_ocp.no_parameters(), t, l)};
       if (input.size() != this->m_hessian_input.size() || input != this->m_hessian_input) {
         this->m_hessian = this->dae().hessian(input.head(INPUTS), l);
         this->m_hessian_input = input;

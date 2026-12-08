@@ -96,6 +96,24 @@ namespace Sandals
   * \dots, \mathbf{h}(\mathbf{x}_n)] \text{.}
   * \f]
   *
+  * <b>Static parameters.</b> The \f$ N_p \f$ parameters \f$ \mathbf{p} \f$ of the problem (see
+  * Sandals::OptimalControlProblem), constant over the horizon, close the variables vector,
+  *
+  * \f[
+  * \mathbf{z} = [\dots, \mathbf{x}_n, \boldsymbol{\mu}_1, \dots, \boldsymbol{\mu}_n, \mathbf{p}] \text{,}
+  * \f]
+  *
+  * with their bounds, nominal magnitudes and guess. They enter the stage equations, the Lagrange term
+  * at the stages, the path and pure state constraints at every point, the Mayer term and the
+  * boundary conditions (not the invariants, see Sandals::OptimalControlProblem): the Jacobian has a
+  * dense border of \f$ N_p \f$ columns, and the Hessian a border of \f$ N_p \f$ rows, coupling them with
+  * the variables of every interval and with the boundary states, plus their own \f$ N_p \times N_p \f$
+  * block. Seen from an interval, the parameters are \f$ N_p \f$ more variables of its block,
+  * \f$ (\mathbf{x}_k, \mathbf{K}_k, \mathbf{u}_k, \mathbf{p}) \f$, shared by all the intervals: the
+  * derivatives of an interval are computed in these extended variables, and scattered to the interval
+  * block, to the border, and to the parameters block. Without parameters (\f$ N_p = 0 \f$, the
+  * default) the extension is empty, and the transcription is unchanged.
+  *
   * \note For DAEs the initial states must be consistent: the boundary conditions must also fix the
   * initial value of the algebraic states (e.g., by imposing the algebraic equations at \f$ t_0 \f$).
   * With stiffly accurate methods (e.g., RadauIIA) the algebraic part of \f$ \mathbf{x}_0 \f$ only
@@ -106,16 +124,18 @@ namespace Sandals
   * \tparam N The dimension of the ODE/DAE system.
   * \tparam U The number of controls.
   * \tparam M The number of invariants of the system.
+  * \tparam NP The number of static parameters of the problem.
   */
-  template <typename Real, Integer S, Integer N, Integer U, Integer M = 0>
+  template <typename Real, Integer S, Integer N, Integer U, Integer M = 0, Integer NP = 0>
   class Collocation
   {
   public:
-    using Problem    = OptimalControlProblem<Real, N, U, M>; /**< Optimal control problem type. */
+    using Problem    = OptimalControlProblem<Real, N, U, M, NP>; /**< Optimal control problem type. */
     using ProblemPtr = std::shared_ptr<Problem>; /**< Optimal control problem shared pointer type. */
     using VectorF    = Eigen::Vector<Real, N>; /**< States vector type. */
     using VectorU    = Eigen::Vector<Real, U>; /**< Controls vector type. */
     using VectorH    = Eigen::Vector<Real, M>; /**< Invariants (and projection multipliers) vector type. */
+    using VectorPar  = Eigen::Vector<Real, NP>; /**< Static parameters vector type. */
     using MatrixJH   = Eigen::Matrix<Real, M, N>; /**< Invariants Jacobian type. */
     using MatrixF    = Eigen::Matrix<Real, N, N>; /**< States matrix type. */
     using MatrixK    = Eigen::Matrix<Real, N, S>; /**< Stage variables matrix type. */
@@ -128,6 +148,7 @@ namespace Sandals
 
     static constexpr Integer D{N + N*S + U}; /**< Number of variables per interval. */
     static constexpr Integer C{N*S + N};     /**< Number of dynamics constraints per interval. */
+    static constexpr Integer E{D + NP};      /**< Number of variables of an interval extended by the parameters. */
 
   private:
     using Index = std::pair<Integer, Integer>;
@@ -148,17 +169,17 @@ namespace Sandals
     bool                    m_stage_path{false}; /**< Impose the path constraints also at the stage points. */
     bool                    m_node_path{true};   /**< Impose the path constraints at the nodes. */
     using MatrixXb = Eigen::Matrix<bool, Eigen::Dynamic, Eigen::Dynamic>;
-    std::array<MatrixXb, S> m_stage_pattern;    /**< Pattern of each stage block of the Jacobian (N x D). */
-    MatrixXb                m_interval_pattern; /**< Pattern of the interval block of the Hessian (D x D). */
-    MatrixXb                m_path_jpattern;    /**< Pattern of the path constraints Jacobian (NG x (N+U)). */
-    MatrixXb                m_path_hpattern;    /**< Pattern of the path constraints Hessian ((N+U) x (N+U)). */
-    std::array<MatrixXb, S> m_stage_path_pattern; /**< Pattern of the path constraints at each stage point (NG x D). */
-    MatrixXb                m_state_jpattern;   /**< Pattern of the pure state constraints Jacobian (NQ x N). */
-    MatrixXb                m_state_hpattern;   /**< Pattern of the pure state constraints Hessian (N x N). */
+    std::array<MatrixXb, S> m_stage_pattern;    /**< Pattern of each stage block of the Jacobian (N x E). */
+    MatrixXb                m_interval_pattern; /**< Pattern of the Hessian of an interval in its variables extended by the parameters (E x E). */
+    MatrixXb                m_path_jpattern;    /**< Pattern of the path constraints Jacobian (NG x (N+U+NP)). */
+    MatrixXb                m_path_hpattern;    /**< Pattern of the path constraints Hessian ((N+U+NP) x (N+U+NP)). */
+    std::array<MatrixXb, S> m_stage_path_pattern; /**< Pattern of the path constraints at each stage point (NG x E). */
+    MatrixXb                m_state_jpattern;   /**< Pattern of the pure state constraints Jacobian (NQ x (N+NP)). */
+    MatrixXb                m_state_hpattern;   /**< Pattern of the pure state constraints Hessian ((N+NP) x (N+NP)). */
     MatrixXb                m_inv_jpattern;     /**< Pattern of the invariants Jacobian (M x N). */
     MatrixXb                m_cont_pattern;     /**< Pattern of the projected continuity block on x_{k+1} (N x N). */
-    MatrixXb                m_bound_jpattern;   /**< Pattern of the boundary conditions Jacobian (NB x 2N). */
-    MatrixXb                m_bound_hpattern;   /**< Pattern of the Mayer and boundary Hessian (2N x 2N). */
+    MatrixXb                m_bound_jpattern;   /**< Pattern of the boundary conditions Jacobian (NB x (2N+NP)). */
+    MatrixXb                m_bound_hpattern;   /**< Pattern of the Mayer and boundary Hessian ((2N+NP) x (2N+NP)). */
     std::vector<Integer>    m_jac_rows;  /**< Jacobian sparsity rows. */
     std::vector<Integer>    m_jac_cols;  /**< Jacobian sparsity columns. */
     std::vector<Integer>    m_hess_rows; /**< Hessian (lower triangle) sparsity rows. */
@@ -168,6 +189,8 @@ namespace Sandals
     /** Entry of the Hessian block of an interval: its local (row, column) and its offset in the block. */
     struct IntervalEntry {Integer row; Integer col; Integer offset;};
     std::vector<IntervalEntry> m_interval_entries; /**< Lower-triangle entries of the Hessian block of an interval. */
+    std::vector<IntervalEntry> m_border_entries;   /**< Entries of the border of an interval (rows of the parameters, local row a < NP, column c < D). */
+    Integer                    m_border_start{0};  /**< Offset of the border entries of the first interval (after all the interval blocks). */
 
   public:
     /**
@@ -222,7 +245,7 @@ namespace Sandals
     Integer intervals() const {return this->m_n;}
 
     /** \return The number of NLP variables. */
-    Integer variables_number() const {return this->m_n*D + N + this->m_n*M;}
+    Integer variables_number() const {return this->m_n*D + N + this->m_n*M + NP;}
 
     /** \return The number of NLP constraints. */
     Integer constraints_number() const
@@ -305,7 +328,8 @@ namespace Sandals
     /** \return True if the scaling is enabled and the problem has nominal magnitudes other than one. */
     bool scaled() const
     {
-      return this->m_scaling && (!(this->m_problem->x_nominal().array() == 1.0).all() || !(this->m_problem->u_nominal().array() == 1.0).all());
+      return this->m_scaling && (!(this->m_problem->x_nominal().array() == 1.0).all() || !(this->m_problem->u_nominal().array() == 1.0).all() ||
+        !(this->m_problem->p_nominal().array() == 1.0).all());
     }
 
     /**
@@ -313,9 +337,10 @@ namespace Sandals
     * scaled ones), as in Sandals::MultipleShooting: the states, the stage variables (increments of the
     * states) and the controls by the inverse of their nominal magnitudes; the stage equations
     * (residuals of the states derivatives) and the continuity conditions (differences of states) as
-    * the states. The multipliers of the projections, the invariants, the boundary conditions, the
-    * path constraints and the pure state constraints are not scaled here. The solver interface then
-    * scales down every row whose gradient is large (see Sandals::nlp_scaling()).
+    * the states; the parameters by the inverse of their nominal magnitudes. The multipliers of the
+    * projections, the invariants, the boundary conditions, the path constraints and the pure state
+    * constraints are not scaled here. The solver interface then scales down every row whose gradient
+    * is large (see Sandals::nlp_scaling()).
     * \param[out] z_scale The variables scaling factors.
     * \param[out] c_scale The constraints scaling factors.
     */
@@ -334,6 +359,7 @@ namespace Sandals
         z_scale.template segment<U>(this->u_index(k)) = u_scale;
         c_scale.template segment<N>(this->continuity_row(k)) = x_scale;
       }
+      z_scale.template segment<NP>(this->p_index()) = this->m_problem->p_nominal().cwiseInverse();
     }
 
     /** \return The number of nonzeros of the constraints Jacobian. */
@@ -368,6 +394,9 @@ namespace Sandals
     * \return The index of the projection multipliers \f$ \boldsymbol{\mu}_{k+1} \f$ (end of the interval).
     */
     Integer mu_index(Integer const k) const {return this->m_n*D + N + k*M;}
+
+    /** \return The index of the static parameters \f$ \mathbf{p} \f$ (the last variables). */
+    Integer p_index() const {return this->m_n*D + N + this->m_n*M;}
 
     /** \param[in] k Interval index. \param[in] i Stage index. \return The first row of the stage equations. */
     Integer stage_row(Integer const k, Integer const i) const {return k*C + i*N;}
@@ -410,6 +439,9 @@ namespace Sandals
     /** \param[in] z NLP variables. \param[in] k Interval index. \return The multipliers \f$ \boldsymbol{\mu}_{k+1} \f$. */
     VectorH mu(VectorX const & z, Integer const k) const {return z.template segment<M>(this->mu_index(k));}
 
+    /** \param[in] z NLP variables. \return The static parameters \f$ \mathbf{p} \f$. */
+    VectorPar p(VectorX const & z) const {return z.template segment<NP>(this->p_index());}
+
     /** \param[in] z NLP variables. \param[in] k Interval index. \return The stage variables \f$ \mathbf{K}_k \f$. */
     MatrixK K(VectorX const & z, Integer const k) const
     {return Eigen::Map<MatrixK const>(z.data() + this->K_index(k, 0));}
@@ -447,13 +479,25 @@ namespace Sandals
     /**
     * Set the initial guess from states and controls functions of time. The stage variables are
     * initialized with the states increment over each interval (so the stage values interpolate the
-    * nodes linearly).
+    * nodes linearly). The guess of the parameters, if any, is left as it is (zero at the
+    * construction), see the overload with the parameters.
     * \param[in] x_guess The states guess \f$ \mathbf{x}(t) \f$.
     * \param[in] u_guess The controls guess \f$ \mathbf{u}(t) \f$ (sampled at the intervals midpoints).
     */
     void guess(FunctionX const & x_guess, FunctionU const & u_guess)
+    {this->guess(x_guess, u_guess, this->p(this->m_guess));}
+
+    /**
+    * Set the initial guess from states and controls functions of time, and the guess of the
+    * parameters (see the overload without the parameters).
+    * \param[in] x_guess The states guess \f$ \mathbf{x}(t) \f$.
+    * \param[in] u_guess The controls guess \f$ \mathbf{u}(t) \f$ (sampled at the intervals midpoints).
+    * \param[in] p_guess The parameters guess \f$ \mathbf{p} \f$.
+    */
+    void guess(FunctionX const & x_guess, FunctionU const & u_guess, VectorPar const & p_guess)
     {
       VectorX & z{this->m_guess};
+      z.template segment<NP>(this->p_index()) = p_guess;
       for (Integer k{0}; k <= this->m_n; ++k) {z.template segment<N>(this->x_index(k)) = x_guess(this->m_t_mesh(k));}
       for (Integer k{0}; k < this->m_n; ++k) {
         Real const t_k{this->m_t_mesh(k)}, h_k{this->m_t_mesh(k+1) - t_k};
@@ -468,24 +512,40 @@ namespace Sandals
     * Set the initial guess by integrating the system forward with the same Runge-Kutta method, from
     * the given initial states and with the given (piecewise-constant) controls. If the system has
     * invariants, the end point of each step is projected on them. The resulting guess satisfies the
-    * dynamics constraints (and the invariants).
+    * dynamics constraints (and the invariants). The parameters, if any, keep their guess (see the
+    * overload with the parameters).
     * \param[in] x_ini The initial states \f$ \mathbf{x}_0 \f$ (should be consistent for DAEs).
     * \param[in] u_guess The controls guess \f$ \mathbf{u}(t) \f$ (sampled at the intervals midpoints).
     * \return True if the integration succeeded, false otherwise.
     */
     bool simulate_guess(VectorF const & x_ini, FunctionU const & u_guess)
+    {return this->simulate_guess(x_ini, u_guess, this->p(this->m_guess));}
+
+    /**
+    * Set the initial guess by integrating the system forward with the given parameters (see the
+    * overload without the parameters), which become the guess of the parameters.
+    * \param[in] x_ini The initial states \f$ \mathbf{x}_0 \f$ (should be consistent for DAEs).
+    * \param[in] u_guess The controls guess \f$ \mathbf{u}(t) \f$ (sampled at the intervals midpoints).
+    * \param[in] p_guess The parameters guess \f$ \mathbf{p} \f$.
+    * \return True if the integration succeeded, false otherwise.
+    */
+    bool simulate_guess(VectorF const & x_ini, FunctionU const & u_guess, VectorPar const & p_guess)
     {
-      auto sys{this->m_problem->system()};
+      // The dynamics with the controls of the current interval and the given parameters
+      Problem const & ocp{*this->m_problem};
       VectorU u_k;
       auto adapter = std::make_shared<ImplicitWrapper<Real, N, 0>>("CollocationGuess",
-        [&] (VectorF const & x, VectorF const & x_dot, Real const t) {return sys->F(x, x_dot, u_k, t);},
-        [&] (VectorF const & x, VectorF const & x_dot, Real const t) {return sys->JF_x(x, x_dot, u_k, t);},
-        [&] (VectorF const & x, VectorF const & x_dot, Real const t) {return sys->JF_x_dot(x, x_dot, u_k, t);});
+        [&] (VectorF const & x, VectorF const & x_dot, Real const t) {return ocp.parametric_dae(x, x_dot, u_k, p_guess, t);},
+        [&] (VectorF const & x, VectorF const & x_dot, Real const t)
+          {return MatrixF(ocp.parametric_dae_jacobian(x, x_dot, u_k, p_guess, t).template leftCols<N>());},
+        [&] (VectorF const & x, VectorF const & x_dot, Real const t)
+          {return MatrixF(ocp.parametric_dae_jacobian(x, x_dot, u_k, p_guess, t).template middleCols<N>(N));});
       RungeKutta<Real, S, N, 0> rk(this->m_tableau, adapter);
       rk.disable_adaptive_mode();
       rk.disable_projection();
 
       VectorX & z{this->m_guess};
+      z.template segment<NP>(this->p_index()) = p_guess;
       VectorF x_k{x_ini}, x_new;
       MatrixK K;
       Real h_new;
@@ -583,6 +643,8 @@ namespace Sandals
         z_lower.template segment<U>(this->u_index(k)) = this->m_problem->u_lower();
         z_upper.template segment<U>(this->u_index(k)) = this->m_problem->u_upper();
       }
+      z_lower.template segment<NP>(this->p_index()) = this->m_problem->p_lower();
+      z_upper.template segment<NP>(this->p_index()) = this->m_problem->p_upper();
       c_lower = VectorX::Zero(this->constraints_number());
       c_upper = VectorX::Zero(this->constraints_number());
       if (this->m_nb > 0) {
@@ -629,7 +691,8 @@ namespace Sandals
     */
     Real objective(VectorX const & z) const
     {
-      Real obj{this->m_problem->mayer(this->x(z, 0), this->x(z, this->m_n))};
+      VectorPar const p{this->p(z)};
+      Real obj{this->m_problem->parametric_mayer(this->x(z, 0), this->x(z, this->m_n), p)};
       for (Integer k{0}; k < this->m_n; ++k) {
         Real const t_k{this->m_t_mesh(k)}, h_k{this->m_t_mesh(k+1) - t_k};
         VectorF const x_k{this->x(z, k)};
@@ -637,7 +700,7 @@ namespace Sandals
         MatrixK const K_k{this->K(z, k)};
         for (Integer i{0}; i < S; ++i) {
           VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
-          obj += h_k * this->m_tableau.b(i) * this->m_problem->lagrange(x_i, u_k, t_k + this->m_tableau.c(i)*h_k);
+          obj += h_k * this->m_tableau.b(i) * this->m_problem->parametric_lagrange(x_i, u_k, p, t_k + this->m_tableau.c(i)*h_k);
         }
       }
       return obj;
@@ -651,9 +714,11 @@ namespace Sandals
     VectorX objective_gradient(VectorX const & z) const
     {
       VectorX grad(VectorX::Zero(this->variables_number()));
-      auto const g_phi{this->m_problem->mayer_gradient(this->x(z, 0), this->x(z, this->m_n))};
+      VectorPar const p{this->p(z)};
+      auto const g_phi{this->m_problem->parametric_mayer_gradient(this->x(z, 0), this->x(z, this->m_n), p)};
       grad.template segment<N>(this->x_index(0))       += g_phi.template head<N>();
-      grad.template segment<N>(this->x_index(this->m_n)) += g_phi.template tail<N>();
+      grad.template segment<N>(this->x_index(this->m_n)) += g_phi.template segment<N>(N);
+      grad.template segment<NP>(this->p_index())       += g_phi.template tail<NP>();
       for (Integer k{0}; k < this->m_n; ++k) {
         Real const t_k{this->m_t_mesh(k)}, h_k{this->m_t_mesh(k+1) - t_k};
         VectorF const x_k{this->x(z, k)};
@@ -662,11 +727,12 @@ namespace Sandals
         for (Integer i{0}; i < S; ++i) {
           VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
           Real const w{h_k * this->m_tableau.b(i)};
-          auto const g_L{this->m_problem->lagrange_gradient(x_i, u_k, t_k + this->m_tableau.c(i)*h_k)};
+          auto const g_L{this->m_problem->parametric_lagrange_gradient(x_i, u_k, p, t_k + this->m_tableau.c(i)*h_k)};
           VectorF const g_x{w * g_L.template head<N>()};
           grad.template segment<N>(this->x_index(k)) += g_x;
           for (Integer j{0}; j < S; ++j) {grad.template segment<N>(this->K_index(k, j)) += this->m_tableau.A(i, j) * g_x;}
-          grad.template segment<U>(this->u_index(k)) += w * g_L.template tail<U>();
+          grad.template segment<U>(this->u_index(k)) += w * g_L.template segment<U>(N);
+          grad.template segment<NP>(this->p_index()) += w * g_L.template tail<NP>();
         }
       }
       return grad;
@@ -685,6 +751,7 @@ namespace Sandals
     {
       VectorX c(this->constraints_number());
       auto const & sys{this->m_problem->system()};
+      VectorPar const p{this->p(z)};
       for (Integer k{0}; k < this->m_n; ++k) {
         Real const t_k{this->m_t_mesh(k)}, h_k{this->m_t_mesh(k+1) - t_k};
         VectorF const x_k{this->x(z, k)};
@@ -693,7 +760,7 @@ namespace Sandals
         for (Integer i{0}; i < S; ++i) {
           VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
           c.template segment<N>(this->stage_row(k, i)) =
-            sys->F(x_i, K_k.col(i)/h_k, u_k, t_k + this->m_tableau.c(i)*h_k);
+            this->m_problem->parametric_dae(x_i, K_k.col(i)/h_k, u_k, p, t_k + this->m_tableau.c(i)*h_k);
         }
         c.template segment<N>(this->continuity_row(k)) = x_k + K_k * this->m_tableau.b - this->x(z, k+1);
 
@@ -707,12 +774,12 @@ namespace Sandals
       }
       if (this->m_nb > 0) {
         c.segment(this->boundary_row(), this->m_nb) =
-          this->m_problem->boundary_conditions(this->x(z, 0), this->x(z, this->m_n));
+          this->m_problem->parametric_boundary_conditions(this->x(z, 0), this->x(z, this->m_n), p);
       }
       if (this->m_ng > 0) {
         for (Integer k{0}; k <= this->m_n; ++k) {
-          c.segment(this->path_row(k), this->node_path_number()) = this->m_problem->path_constraints(
-            this->x(z, k), this->u(z, std::min(k, this->m_n-1)), this->m_t_mesh(k))(this->m_node_rows);
+          c.segment(this->path_row(k), this->node_path_number()) = this->m_problem->parametric_path_constraints(
+            this->x(z, k), this->u(z, std::min(k, this->m_n-1)), p, this->m_t_mesh(k))(this->m_node_rows);
         }
         if (this->stage_point_path_number() > 0) {
           for (Integer k{0}; k < this->m_n; ++k) {
@@ -723,14 +790,14 @@ namespace Sandals
             for (Integer i{0}; i < S; ++i) {
               VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
               c.segment(this->stage_path_row(k, i), this->stage_point_path_number()) =
-                this->m_problem->path_constraints(x_i, u_k, t_k + this->m_tableau.c(i)*h_k)(this->m_stage_rows);
+                this->m_problem->parametric_path_constraints(x_i, u_k, p, t_k + this->m_tableau.c(i)*h_k)(this->m_stage_rows);
             }
           }
         }
       }
       if (this->m_nq > 0) {
         for (Integer k{0}; k <= this->m_n; ++k) {
-          c.segment(this->state_row(k), this->m_nq) = this->m_problem->state_constraints(this->x(z, k), this->m_t_mesh(k));
+          c.segment(this->state_row(k), this->m_nq) = this->m_problem->parametric_state_constraints(this->x(z, k), p, this->m_t_mesh(k));
         }
       }
       return c;
@@ -781,28 +848,39 @@ namespace Sandals
       VectorX values(VectorX::Zero(this->hessian_nnz()));
 
       // Block of each interval (variables x_k, K_k, u_k): the blocks are disjoint and stored one after
-      // the other, with the same entries (see build_hessian_structure())
+      // the other, with the same entries (see build_hessian_structure()). The rows of the parameters
+      // in the Hessian of an interval go to its border, stored likewise after all the blocks, and to
+      // the block of the parameters, the sum over the intervals.
+      VectorPar const p{this->p(z)};
       Integer const block_nnz{static_cast<Integer>(this->m_interval_entries.size())};
+      Integer const border_nnz{static_cast<Integer>(this->m_border_entries.size())};
+      Eigen::Matrix<Real, NP, NP> H_pp(Eigen::Matrix<Real, NP, NP>::Zero());
       for (Integer k{0}; k < this->m_n; ++k) {
-        MatrixD const H{this->interval_hessian(z, k, sigma, lambda)};
+        MatrixE const H{this->interval_hessian(z, k, sigma, lambda)};
         Integer const base{k*block_nnz};
         for (IntervalEntry const & e : this->m_interval_entries) {values(base + e.offset) += H(e.row, e.col);}
+        if constexpr (NP > 0) {
+          Integer const border{this->m_border_start + k*border_nnz};
+          for (IntervalEntry const & e : this->m_border_entries) {values(border + e.offset) += H(D + e.row, e.col);}
+          H_pp += H.template bottomRightCorner<NP, NP>();
+        }
       }
+      if constexpr (NP > 0) {this->accumulate(this->p_indices(), H_pp, values);}
 
-      // Path constraints at the last node (variables x_n, u_{n-1})
+      // Path constraints at the last node (variables x_n, u_{n-1}, p)
       if (this->node_path_number() > 0) {
         Integer const n{this->m_n};
         VectorX const lambda_g{this->path_multipliers(lambda, this->path_row(n), this->m_node_rows)};
-        this->accumulate(this->path_indices(n), this->m_problem->path_constraints_hessian(
-          this->x(z, n), this->u(z, n-1), this->m_t_mesh(n), lambda_g), values);
+        this->accumulate(this->path_indices(n), this->m_problem->parametric_path_constraints_hessian(
+          this->x(z, n), this->u(z, n-1), p, this->m_t_mesh(n), lambda_g), values);
       }
 
-      // Pure state constraints at the last node (variables x_n)
+      // Pure state constraints at the last node (variables x_n, p)
       if (this->m_nq > 0) {
         Integer const n{this->m_n};
         VectorX const lambda_q{lambda.segment(this->state_row(n), this->m_nq)};
-        this->accumulate(this->state_indices(n), this->m_problem->state_constraints_hessian(
-          this->x(z, n), this->m_t_mesh(n), lambda_q), values);
+        this->accumulate(this->state_indices(n), this->m_problem->parametric_state_constraints_hessian(
+          this->x(z, n), p, this->m_t_mesh(n), lambda_q), values);
       }
 
       // Projection on the invariants (variables x_{k+1}, mu_{k+1})
@@ -812,13 +890,13 @@ namespace Sandals
         }
       }
 
-      // Mayer term and boundary conditions (variables x_0, x_n)
+      // Mayer term and boundary conditions (variables x_0, x_n, p)
       VectorF const x_0{this->x(z, 0)};
       VectorF const x_n{this->x(z, this->m_n)};
-      MatrixB boundary_hessian(sigma * this->m_problem->mayer_hessian(x_0, x_n));
+      MatrixBP boundary_hessian(sigma * this->m_problem->parametric_mayer_hessian(x_0, x_n, p));
       if (this->m_nb > 0) {
         VectorX const lambda_b{lambda.segment(this->boundary_row(), this->m_nb)};
-        boundary_hessian += this->m_problem->boundary_conditions_hessian(x_0, x_n, lambda_b);
+        boundary_hessian += this->m_problem->parametric_boundary_conditions_hessian(x_0, x_n, p, lambda_b);
       }
       this->accumulate(this->boundary_indices(), boundary_hessian, values);
 
@@ -954,6 +1032,27 @@ namespace Sandals
     * These approximations converge with the order of the discrete adjoint scheme, which for the
     * collocation methods (with \f$ \sum_i b_i a_{ij} = b_j(1 - c_j) \f$) is the order of the method
     * on the smooth arcs (Hager, 2000).
+    *
+    * <b>Static parameters.</b> The stationarity of the Lagrangian in the parameters \f$ \mathbf{p}
+    * \f$, written with the multipliers as returned here, is the quadrature of the one of the
+    * continuous problem (Huber, Gerdts and Bertolazzi, 2018): the densities enter with the weights
+    * \f$ h_k b_i \f$, the masses and the values as they are,
+    * \f[
+    *   \partial_{\mathbf{p}}(\phi + \boldsymbol{\nu}^\top\mathbf{b}) + \sum_{k,i} h_k b_i \left(
+    *   \partial_{\mathbf{p}}L + \partial_{\mathbf{p}}\mathbf{F}^\top\boldsymbol{\mu} +
+    *   \partial_{\mathbf{p}}\mathbf{g}^\top\boldsymbol{\mu}_g \right)_{k,i} + \sum_k \left(
+    *   \partial_{\mathbf{p}}\mathbf{q}^\top\boldsymbol{\eta}_k + \partial_{\mathbf{p}}\mathbf{g}^\top
+    *   \boldsymbol{\lambda}_{g,k} \right) + \boldsymbol{\pi} = \mathbf{0} \text{,}
+    * \f]
+    * with \f$ \boldsymbol{\nu} \f$ the multipliers of the boundary conditions (Multipliers::boundary),
+    * \f$ \boldsymbol{\mu} \f$ and \f$ \boldsymbol{\mu}_g \f$ the densities of the dynamics and of the
+    * path constraints at the stage points (Multipliers::dynamics and path_stages), \f$
+    * \boldsymbol{\eta}_k \f$ the masses of the pure state constraints (Multipliers::state), \f$
+    * \boldsymbol{\lambda}_{g,k} \f$ the multipliers of the path constraints at the nodes
+    * (Multipliers::path_nodes), and \f$ \boldsymbol{\pi} = \mathbf{z}_{U} - \mathbf{z}_{L} \f$ those of
+    * the bounds on the parameters (Multipliers::parameters, in the convention of the bounds on the
+    * states). The three scales (densities, masses, values) are consistent: no other factor of the
+    * step appears.
     */
     struct Multipliers
     {
@@ -965,6 +1064,8 @@ namespace Sandals
       MatrixX  invariants;  /**< Multipliers of the invariants rows \f$ \mathbf{h}(\mathbf{x}_{k+1}) = \mathbf{0} \f$ of the projection, as they are, column \f$ k \f$ (\f$ M \times n \f$). */
       MatrixXN costate_right; /**< Costate at the nodes after the masses \f$ \mathbf{p}(t_k^+) \f$, from the stationarity in \f$ \mathbf{x}_k \f$, column \f$ k \f$ (\f$ N \times (n+1) \f$; NaN unless computed from the variables; it includes the masses of the bounds only if these are given). */
       MatrixXN bounds;      /**< Masses of the bounds on the states at the nodes \f$ \boldsymbol{\beta}_k = \mathbf{z}_{U,k} - \mathbf{z}_{L,k} \f$, not divided by the step, column \f$ k \f$ (\f$ N \times (n+1) \f$; NaN unless the bound multipliers are given). */
+      VectorX  boundary;    /**< Multipliers of the boundary conditions \f$ \boldsymbol{\nu} \f$, as they are (\f$ n_b \f$). */
+      VectorPar parameters; /**< Multipliers of the bounds on the parameters \f$ \boldsymbol{\pi} = \mathbf{z}_U - \mathbf{z}_L \f$, as they are (\f$ N_p \f$; NaN unless the bound multipliers are given). */
     };
 
     /**
@@ -990,6 +1091,8 @@ namespace Sandals
       m.invariants.resize(M, n);
       m.costate_right.setConstant(N, n + 1, nan);
       m.bounds.setConstant(N, n + 1, nan);
+      m.boundary = lambda.segment(this->boundary_row(), this->m_nb);
+      m.parameters.setConstant(nan);
       for (Integer k{0}; k < n; ++k) {
         Real const h_k{this->m_t_mesh(k+1) - this->m_t_mesh(k)};
         for (Integer i{0}; i < S; ++i) {
@@ -1014,7 +1117,8 @@ namespace Sandals
     /**
     * Read the multipliers of the NLP as those of the optimal control problem (see Multipliers),
     * including the masses of the bounds on the states \f$ \boldsymbol{\beta}_k = \mathbf{z}_{U,k} -
-    * \mathbf{z}_{L,k} \f$ (see Multipliers::bounds). The costate at \f$ t_0 \f$ is left NaN.
+    * \mathbf{z}_{L,k} \f$ (see Multipliers::bounds), and the multipliers of the bounds on the
+    * parameters (see Multipliers::parameters). The costate at \f$ t_0 \f$ is left NaN.
     * \param[in] lambda The constraints multipliers (see the overload with the multipliers only).
     * \param[in] z_lower The multipliers of the lower bounds of the variables \f$ \mathbf{z}_L \geq
     * \mathbf{0} \f$, in IPOPT's convention and unscaled, as Sandals::IpoptResult::z_lower.
@@ -1026,6 +1130,7 @@ namespace Sandals
     {
       Multipliers m{this->multipliers(lambda)};
       m.bounds = this->bound_masses(z_lower, z_upper);
+      m.parameters = z_upper.template segment<NP>(this->p_index()) - z_lower.template segment<NP>(this->p_index());
       return m;
     }
 
@@ -1134,9 +1239,10 @@ namespace Sandals
       Integer const n{this->m_n};
       VectorF const x_0{this->x(z, 0)};
       VectorF const x_n{this->x(z, n)};
-      VectorF p_0{-this->m_problem->mayer_gradient(x_0, x_n).template head<N>()};
+      VectorPar const param{this->p(z)};
+      VectorF p_0{-this->m_problem->parametric_mayer_gradient(x_0, x_n, param).template head<N>()};
       if (this->m_nb > 0) {
-        MatrixX const Jb{this->m_problem->boundary_conditions_jacobian(x_0, x_n)};
+        MatrixX const Jb{this->m_problem->parametric_boundary_conditions_jacobian(x_0, x_n, param)};
         p_0 -= Jb.leftCols(N).transpose() * lambda.segment(this->boundary_row(), this->m_nb);
       }
       m.costate.col(0) = p_0;
@@ -1156,28 +1262,37 @@ namespace Sandals
           }
         }
         if (this->m_nq > 0) {
-          p -= this->m_problem->state_constraints_jacobian(x_k, t_k).transpose() * m.state.col(k);
+          p -= this->m_problem->parametric_state_constraints_jacobian(x_k, param, t_k).leftCols(N).transpose() * m.state.col(k);
         }
         if (with_bounds) {p -= m.bounds.col(k);}
         if (this->node_path_number() > 0) {
-          MatrixX const Jg{this->m_problem->path_constraints_jacobian(x_k, this->u(z, std::min(k, n-1)), t_k)};
+          MatrixX const Jg{this->m_problem->parametric_path_constraints_jacobian(x_k, this->u(z, std::min(k, n-1)), param, t_k)};
           p -= Jg.leftCols(N).transpose() * m.path_nodes.col(k);
         }
         m.costate_right.col(k) = p;
       }
     }
 
-    using MatrixW  =Eigen::Matrix<Real, 2*N+U, 2*N+U>; /**< Hessian in the stage arguments (x, x', u). */
-    using MatrixPW = Eigen::Matrix<Real, 2*N+U, D>;     /**< Map from interval variables to stage arguments. */
-    using MatrixPL = Eigen::Matrix<Real, N+U, D>;       /**< Map from interval variables to (x, u) arguments. */
-    using MatrixD  = Eigen::Matrix<Real, D, D>;         /**< Hessian in the interval variables. */
-    using MatrixB  = Eigen::Matrix<Real, 2*N, 2*N>;     /**< Hessian in the boundary states (x_0, x_n). */
-    using SparseMap = Eigen::SparseMatrix<Real>;         /**< Sparse linear map (from the interval variables to the arguments of a point). */
+    using MatrixW  = Eigen::Matrix<Real, 2*N+U+NP, 2*N+U+NP>; /**< Hessian in the stage arguments (x, x', u, p). */
+    using MatrixPW = Eigen::Matrix<Real, 2*N+U+NP, E>;       /**< Map from the extended interval variables to the stage arguments. */
+    using MatrixPL = Eigen::Matrix<Real, N+U+NP, E>;         /**< Map from the extended interval variables to the (x, u, p) arguments. */
+    using MatrixPQ = Eigen::Matrix<Real, N+NP, E>;           /**< Map from the extended interval variables to the (x, p) arguments. */
+    using MatrixE  = Eigen::Matrix<Real, E, E>;              /**< Hessian in the extended interval variables. */
+    using MatrixBP = Eigen::Matrix<Real, 2*N+NP, 2*N+NP>;    /**< Hessian in the boundary arguments (x_0, x_n, p). */
+    using SparseMap = Eigen::SparseMatrix<Real>;             /**< Sparse linear map (from the interval variables to the arguments of a point). */
 
     /**
-    * Linear map from the interval variables \f$ (\mathbf{x}_k, \mathbf{K}_k, \mathbf{u}_k) \f$ to the
-    * arguments of the \f$ i \f$-th stage \f$ (\mathbf{x}_k + \sum_j a_{ij}\mathbf{K}_{k,j},
-    * \mathbf{K}_{k,i}/h_k, \mathbf{u}_k) \f$.
+    * \param[in] k Interval index. \param[in] c Index in the extended variables of the interval.
+    * \return The NLP index of the variable: the variables of the interval (\f$ c < D \f$) are stored
+    * contiguously from \f$ \mathbf{x}_k \f$, the parameters (\f$ c \geq D \f$) at the end.
+    */
+    Integer interval_index(Integer const k, Integer const c) const
+    {return c < D ? this->x_index(k) + c : this->p_index() + c - D;}
+
+    /**
+    * Linear map from the extended interval variables \f$ (\mathbf{x}_k, \mathbf{K}_k, \mathbf{u}_k,
+    * \mathbf{p}) \f$ to the arguments of the \f$ i \f$-th stage \f$ (\mathbf{x}_k + \sum_j a_{ij}
+    * \mathbf{K}_{k,j}, \mathbf{K}_{k,i}/h_k, \mathbf{u}_k, \mathbf{p}) \f$.
     */
     MatrixPW stage_map(Integer const i, Real const h_k) const
     {
@@ -1188,12 +1303,14 @@ namespace Sandals
       }
       P.template block<N, N>(N, N + i*N) = MatrixF::Identity() / h_k;
       P.template block<U, U>(2*N, N + N*S).setIdentity();
+      P.template block<NP, NP>(2*N + U, D).setIdentity();
       return P;
     }
 
     /**
-    * Linear map from the interval variables to the arguments \f$ (\mathbf{x}_k + \sum_j a_{ij}
-    * \mathbf{K}_{k,j}, \mathbf{u}_k) \f$ of the path constraints at the \f$ i \f$-th stage point.
+    * Linear map from the extended interval variables to the arguments \f$ (\mathbf{x}_k + \sum_j
+    * a_{ij}\mathbf{K}_{k,j}, \mathbf{u}_k, \mathbf{p}) \f$ of the path constraints at the \f$ i \f$-th
+    * stage point.
     */
     MatrixPL stage_path_map(Integer const i) const
     {
@@ -1201,45 +1318,50 @@ namespace Sandals
       Q.template block<N, N>(0, 0).setIdentity();
       for (Integer j{0}; j < S; ++j) {Q.template block<N, N>(0, N + j*N) = this->m_tableau.A(i, j) * MatrixF::Identity();}
       Q.template block<U, U>(N, N + N*S).setIdentity();
+      Q.template block<NP, NP>(N + U, D).setIdentity();
       return Q;
     }
 
     /**
-    * Full symmetric Hessian of the weighted system \f$ \boldsymbol{\lambda}^\top\mathbf{F} \f$ in the
-    * stage arguments \f$ (\mathbf{x}, \mathbf{x}^{\prime}, \mathbf{u}) \f$, assembled from the blocks.
+    * Linear map from the extended interval variables to the arguments \f$ (\mathbf{x}_k,
+    * \mathbf{u}_k, \mathbf{p}) \f$ of the path constraints at the node \f$ t_k \f$.
     */
-    MatrixW stage_hessian(VectorF const & x, VectorF const & x_dot, VectorU const & u, Real const t,
-      VectorF const & lambda) const
+    static MatrixPL node_path_map()
     {
-      auto const & sys{this->m_problem->system()};
-      MatrixF const H_x_x{sys->HF_x_x(x, x_dot, u, t, lambda)};
-      MatrixF const H_x_xd{sys->HF_x_x_dot(x, x_dot, u, t, lambda)};
-      MatrixF const H_xd_xd{sys->HF_x_dot_x_dot(x, x_dot, u, t, lambda)};
-      auto const H_x_u{sys->HF_x_u(x, x_dot, u, t, lambda)};
-      auto const H_xd_u{sys->HF_x_dot_u(x, x_dot, u, t, lambda)};
-      auto const H_u_u{sys->HF_u_u(x, x_dot, u, t, lambda)};
-
-      MatrixW W;
-      W << H_x_x,               H_x_xd,               H_x_u,
-           H_x_xd.transpose(),  H_xd_xd,              H_xd_u,
-           H_x_u.transpose(),   H_xd_u.transpose(),   H_u_u;
-      return W;
+      MatrixPL R(MatrixPL::Zero());
+      R.template block<N, N>(0, 0).setIdentity();
+      R.template block<U, U>(N, N + N*S).setIdentity();
+      R.template block<NP, NP>(N + U, D).setIdentity();
+      return R;
     }
 
     /**
-    * Hessian of the Lagrangian restricted to the variables of the \f$ k \f$-th interval: stage
-    * equations, Lagrange term at the stages, path and pure state constraints at the node \f$ t_k \f$,
-    * and path constraints at the stage points.
+    * Linear map from the extended interval variables to the arguments \f$ (\mathbf{x}_k, \mathbf{p})
+    * \f$ of the pure state constraints at the node \f$ t_k \f$.
     */
-    MatrixD interval_hessian(VectorX const & z, Integer const k, Real const sigma, VectorX const & lambda) const
+    static MatrixPQ node_state_map()
+    {
+      MatrixPQ R(MatrixPQ::Zero());
+      R.template block<N, N>(0, 0).setIdentity();
+      R.template block<NP, NP>(N, D).setIdentity();
+      return R;
+    }
+
+    /**
+    * Hessian of the Lagrangian restricted to the variables of the \f$ k \f$-th interval extended by
+    * the parameters: stage equations, Lagrange term at the stages, path and pure state constraints at
+    * the node \f$ t_k \f$, and path constraints at the stage points.
+    */
+    MatrixE interval_hessian(VectorX const & z, Integer const k, Real const sigma, VectorX const & lambda) const
     {
       Real const t_k{this->m_t_mesh(k)};
       Real const h_k{this->m_t_mesh(k+1) - t_k};
       VectorF const x_k{this->x(z, k)};
       VectorU const u_k{this->u(z, k)};
       MatrixK const K_k{this->K(z, k)};
+      VectorPar const p{this->p(z)};
 
-      MatrixD H(MatrixD::Zero());
+      MatrixE H(MatrixE::Zero());
       for (Integer i{0}; i < S; ++i) {
         Real const t_i{t_k + this->m_tableau.c(i)*h_k};
         VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
@@ -1249,40 +1371,37 @@ namespace Sandals
 
         // Stage equations: chain rule through the linear map P
         VectorF const lambda_i{lambda.template segment<N>(this->stage_row(k, i))};
-        H += P_sparse.transpose() * MatrixX(this->stage_hessian(x_i, x_dot_i, u_k, t_i, lambda_i) * P_sparse);
+        H += P_sparse.transpose() * MatrixX(this->m_problem->parametric_dae_hessian(x_i, x_dot_i, u_k, p, t_i, lambda_i) * P_sparse);
 
-        // Lagrange term with quadrature weight h_k b_i (arguments x and u only)
+        // Lagrange term with quadrature weight h_k b_i (arguments x, u and p only)
         if (sigma != Real(0.0)) {
           MatrixPL Q;
-          Q << P.template topRows<N>(), P.template bottomRows<U>();
+          Q << P.template topRows<N>(), P.template bottomRows<U+NP>();
           SparseMap const Q_sparse{Q.sparseView()};
           Real const weight{sigma * h_k * this->m_tableau.b(i)};
-          H += Q_sparse.transpose() * MatrixX(weight * this->m_problem->lagrange_hessian(x_i, u_k, t_i) * Q_sparse);
+          H += Q_sparse.transpose() * MatrixX(weight * this->m_problem->parametric_lagrange_hessian(x_i, u_k, p, t_i) * Q_sparse);
         }
       }
 
-      // Path constraints at the node t_k (arguments x_k and u_k), and pure state constraints there
-      // (argument x_k, the first rows of the same linear map)
-      MatrixPL R(MatrixPL::Zero());
-      R.template block<N, N>(0, 0).setIdentity();
-      R.template block<U, U>(N, N + N*S).setIdentity();
-      SparseMap const R_sparse{R.sparseView()};
+      // Path constraints at the node t_k (arguments x_k, u_k and p), and pure state constraints there
+      // (arguments x_k and p)
+      SparseMap const R_sparse{node_path_map().sparseView()};
       if (this->m_nq > 0) {
-        SparseMap const Rx_sparse{R.template topRows<N>().sparseView()};
+        SparseMap const Rx_sparse{node_state_map().sparseView()};
         VectorX const lambda_q{lambda.segment(this->state_row(k), this->m_nq)};
-        H += Rx_sparse.transpose() * MatrixX(this->m_problem->state_constraints_hessian(x_k, t_k, lambda_q) * Rx_sparse);
+        H += Rx_sparse.transpose() * MatrixX(this->m_problem->parametric_state_constraints_hessian(x_k, p, t_k, lambda_q) * Rx_sparse);
       }
       if (this->m_ng > 0) {
         if (this->node_path_number() > 0) { // all zero multipliers otherwise
           VectorX const lambda_g{this->path_multipliers(lambda, this->path_row(k), this->m_node_rows)};
-          H += R_sparse.transpose() * MatrixX(this->m_problem->path_constraints_hessian(x_k, u_k, t_k, lambda_g) * R_sparse);
+          H += R_sparse.transpose() * MatrixX(this->m_problem->parametric_path_constraints_hessian(x_k, u_k, p, t_k, lambda_g) * R_sparse);
         }
         if (this->stage_point_path_number() > 0) {
           for (Integer i{0}; i < S; ++i) {
             SparseMap const Q_sparse{this->stage_path_map(i).sparseView()};
             VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
             VectorX const lambda_gi{this->path_multipliers(lambda, this->stage_path_row(k, i), this->m_stage_rows)};
-            H += Q_sparse.transpose() * MatrixX(this->m_problem->path_constraints_hessian(x_i, u_k, t_k + this->m_tableau.c(i)*h_k, lambda_gi) * Q_sparse);
+            H += Q_sparse.transpose() * MatrixX(this->m_problem->parametric_path_constraints_hessian(x_i, u_k, p, t_k + this->m_tableau.c(i)*h_k, lambda_gi) * Q_sparse);
           }
         }
       }
@@ -1343,29 +1462,33 @@ namespace Sandals
         rows.push_back(r); cols.push_back(c);
         if constexpr (Values) {vals.push_back(v);} else {(void)v;}
       };
+      VectorPar p(VectorPar::Zero());
+      if constexpr (Values) {p = this->p(*z);}
 
       for (Integer k{0}; k < this->m_n; ++k) {
         Real const t_k{this->m_t_mesh(k)}, h_k{this->m_t_mesh(k+1) - t_k};
         VectorF x_k; VectorU u_k; MatrixK K_k;
         if constexpr (Values) {x_k = this->x(*z, k); u_k = this->u(*z, k); K_k = this->K(*z, k);}
 
-        // Stage equations (dense N x D blocks)
+        // Stage equations (N x E blocks on the interval variables and the parameters)
         for (Integer i{0}; i < S; ++i) {
-          Eigen::Matrix<Real, N, D> B(Eigen::Matrix<Real, N, D>::Zero());
+          Eigen::Matrix<Real, N, E> B(Eigen::Matrix<Real, N, E>::Zero());
           if constexpr (Values) {
             Real const t_i{t_k + this->m_tableau.c(i)*h_k};
             VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
             VectorF const x_dot_i{K_k.col(i)/h_k};
-            MatrixF const JF_x{sys->JF_x(x_i, x_dot_i, u_k, t_i)};
+            auto const JF{this->m_problem->parametric_dae_jacobian(x_i, x_dot_i, u_k, p, t_i)};
+            MatrixF const JF_x{JF.template leftCols<N>()};
             B.template block<N, N>(0, 0) = JF_x;
             for (Integer j{0}; j < S; ++j) {B.template block<N, N>(0, N + j*N) = this->m_tableau.A(i, j) * JF_x;}
-            B.template block<N, N>(0, N + i*N) += sys->JF_x_dot(x_i, x_dot_i, u_k, t_i) / h_k;
-            B.template block<N, U>(0, N + N*S) = sys->JF_u(x_i, x_dot_i, u_k, t_i);
+            B.template block<N, N>(0, N + i*N) += JF.template middleCols<N>(N) / h_k;
+            B.template block<N, U>(0, N + N*S) = JF.template middleCols<U>(2*N);
+            B.template block<N, NP>(0, D) = JF.template rightCols<NP>();
           }
           MatrixXb const & pattern{this->m_stage_pattern[i]};
           for (Integer r{0}; r < N; ++r) {
-            for (Integer c{0}; c < D; ++c) {
-              if (pattern(r, c)) {push(this->stage_row(k, i) + r, this->x_index(k) + c, B(r, c));}
+            for (Integer c{0}; c < E; ++c) {
+              if (pattern(r, c)) {push(this->stage_row(k, i) + r, this->interval_index(k, c), B(r, c));}
             }
           }
         }
@@ -1397,56 +1520,57 @@ namespace Sandals
         }
       }
 
-      // Boundary conditions (blocks on x_0 and x_n, within the pattern of the problem)
+      // Boundary conditions (blocks on x_0, x_n and p, within the pattern of the problem)
       if (this->m_nb > 0) {
-        MatrixX Jb(MatrixX::Zero(this->m_nb, 2*N));
-        if constexpr (Values) {Jb = this->m_problem->boundary_conditions_jacobian(this->x(*z, 0), this->x(*z, this->m_n));}
+        MatrixX Jb(MatrixX::Zero(this->m_nb, 2*N+NP));
+        if constexpr (Values) {Jb = this->m_problem->parametric_boundary_conditions_jacobian(this->x(*z, 0), this->x(*z, this->m_n), p);}
+        std::vector<Integer> const idx(this->boundary_indices());
         for (Integer r{0}; r < this->m_nb; ++r) {
-          for (Integer c{0}; c < N; ++c) {if (this->m_bound_jpattern(r, c)) {push(this->boundary_row() + r, this->x_index(0) + c, Jb(r, c));}}
-          for (Integer c{0}; c < N; ++c) {if (this->m_bound_jpattern(r, N + c)) {push(this->boundary_row() + r, this->x_index(this->m_n) + c, Jb(r, N + c));}}
+          for (Integer c{0}; c < 2*N+NP; ++c) {if (this->m_bound_jpattern(r, c)) {push(this->boundary_row() + r, idx[c], Jb(r, c));}}
         }
       }
 
-      // Path constraints (dense blocks on x_k and u_k)
+      // Path constraints (blocks on x_k, u_k and p)
       if (this->m_ng > 0) {
         for (Integer k{0}; k <= this->m_n; ++k) {
-          MatrixX Jg(MatrixX::Zero(this->m_ng, N+U));
+          MatrixX Jg(MatrixX::Zero(this->m_ng, N+U+NP));
           if constexpr (Values) {
-            Jg = this->m_problem->path_constraints_jacobian(this->x(*z, k), this->u(*z, std::min(k, this->m_n-1)), this->m_t_mesh(k));
+            Jg = this->m_problem->parametric_path_constraints_jacobian(this->x(*z, k), this->u(*z, std::min(k, this->m_n-1)), p, this->m_t_mesh(k));
           }
           std::vector<Integer> const idx(this->path_indices(k));
           for (Integer q{0}; q < this->node_path_number(); ++q) {
             Integer const r{this->m_node_rows[q]};
-            for (Integer c{0}; c < N+U; ++c) {if (this->m_path_jpattern(r, c)) {push(this->path_row(k) + q, idx[c], Jg(r, c));}}
+            for (Integer c{0}; c < N+U+NP; ++c) {if (this->m_path_jpattern(r, c)) {push(this->path_row(k) + q, idx[c], Jg(r, c));}}
           }
         }
-        // At the stage points (blocks on the interval variables x_k, K_k, u_k)
+        // At the stage points (blocks on the interval variables x_k, K_k, u_k and p)
         if (this->stage_point_path_number() > 0) {
           for (Integer k{0}; k < this->m_n; ++k) {
             for (Integer i{0}; i < S; ++i) {
-              MatrixX Jgi(MatrixX::Zero(this->m_ng, D));
+              MatrixX Jgi(MatrixX::Zero(this->m_ng, E));
               if constexpr (Values) {
                 Real const t_k{this->m_t_mesh(k)}, h_k{this->m_t_mesh(k+1) - t_k};
                 VectorF const x_i{this->x(*z, k) + this->K(*z, k) * this->m_tableau.A.row(i).transpose()};
-                Jgi = this->m_problem->path_constraints_jacobian(x_i, this->u(*z, k), t_k + this->m_tableau.c(i)*h_k) * this->stage_path_map(i);
+                Jgi = this->m_problem->parametric_path_constraints_jacobian(x_i, this->u(*z, k), p, t_k + this->m_tableau.c(i)*h_k) * this->stage_path_map(i);
               }
               MatrixXb const & pattern{this->m_stage_path_pattern[i]};
               for (Integer q{0}; q < this->stage_point_path_number(); ++q) {
                 Integer const r{this->m_stage_rows[q]};
-                for (Integer c{0}; c < D; ++c) {if (pattern(r, c)) {push(this->stage_path_row(k, i) + q, this->x_index(k) + c, Jgi(r, c));}}
+                for (Integer c{0}; c < E; ++c) {if (pattern(r, c)) {push(this->stage_path_row(k, i) + q, this->interval_index(k, c), Jgi(r, c));}}
               }
             }
           }
         }
       }
 
-      // Pure state constraints (blocks on x_k, within the pattern of the problem)
+      // Pure state constraints (blocks on x_k and p, within the pattern of the problem)
       if (this->m_nq > 0) {
         for (Integer k{0}; k <= this->m_n; ++k) {
-          MatrixX Jq(MatrixX::Zero(this->m_nq, N));
-          if constexpr (Values) {Jq = this->m_problem->state_constraints_jacobian(this->x(*z, k), this->m_t_mesh(k));}
+          MatrixX Jq(MatrixX::Zero(this->m_nq, N+NP));
+          if constexpr (Values) {Jq = this->m_problem->parametric_state_constraints_jacobian(this->x(*z, k), p, this->m_t_mesh(k));}
+          std::vector<Integer> const idx(this->state_indices(k));
           for (Integer r{0}; r < this->m_nq; ++r) {
-            for (Integer c{0}; c < N; ++c) {if (this->m_state_jpattern(r, c)) {push(this->state_row(k) + r, this->x_index(k) + c, Jq(r, c));}}
+            for (Integer c{0}; c < N+NP; ++c) {if (this->m_state_jpattern(r, c)) {push(this->state_row(k) + r, idx[c], Jq(r, c));}}
           }
         }
       }
@@ -1508,38 +1632,42 @@ namespace Sandals
 
     /**
     * Build the structural patterns of the blocks from those of the problem: the stage blocks of the
-    * Jacobian (the stage arguments are x_k + sum_j a_ij K_j, K_i/h and u_k), the interval block of the
-    * Hessian (the stage Hessians, the Lagrange term, and the path and pure state constraints at the
-    * node, through the same linear maps), and the path, state, invariants and projection blocks.
+    * Jacobian (the stage arguments are x_k + sum_j a_ij K_j, K_i/h, u_k and p), the Hessian of an
+    * interval in its variables extended by the parameters (the stage Hessians, the Lagrange term, and
+    * the path and pure state constraints at the node, through the same linear maps), and the path,
+    * state, invariants and projection blocks.
     */
     void build_patterns()
     {
       if (!this->m_sparsity) { // dense blocks
-        for (Integer i{0}; i < S; ++i) {this->m_stage_pattern[i] = MatrixXb::Constant(N, D, true);}
-        this->m_interval_pattern = MatrixXb::Constant(D, D, true);
-        this->m_path_jpattern = MatrixXb::Constant(this->m_ng, N+U, true);
-        this->m_path_hpattern = MatrixXb::Constant(N+U, N+U, true);
-        for (Integer i{0}; i < S; ++i) {this->m_stage_path_pattern[i] = MatrixXb::Constant(this->m_ng, D, true);}
-        this->m_state_jpattern = MatrixXb::Constant(this->m_nq, N, true);
-        this->m_state_hpattern = MatrixXb::Constant(N, N, true);
+        for (Integer i{0}; i < S; ++i) {this->m_stage_pattern[i] = MatrixXb::Constant(N, E, true);}
+        this->m_interval_pattern = MatrixXb::Constant(E, E, true);
+        this->m_path_jpattern = MatrixXb::Constant(this->m_ng, N+U+NP, true);
+        this->m_path_hpattern = MatrixXb::Constant(N+U+NP, N+U+NP, true);
+        for (Integer i{0}; i < S; ++i) {this->m_stage_path_pattern[i] = MatrixXb::Constant(this->m_ng, E, true);}
+        this->m_state_jpattern = MatrixXb::Constant(this->m_nq, N+NP, true);
+        this->m_state_hpattern = MatrixXb::Constant(N+NP, N+NP, true);
         this->m_inv_jpattern = MatrixXb::Constant(M, N, true);
         this->m_cont_pattern = MatrixXb::Constant(N, N, true);
-        this->m_bound_jpattern = MatrixXb::Constant(this->m_nb, 2*N, true);
-        this->m_bound_hpattern = MatrixXb::Constant(2*N, 2*N, true);
+        this->m_bound_jpattern = MatrixXb::Constant(this->m_nb, 2*N+NP, true);
+        this->m_bound_hpattern = MatrixXb::Constant(2*N+NP, 2*N+NP, true);
         return;
       }
       using MatrixXd = Eigen::Matrix<Real, Eigen::Dynamic, Eigen::Dynamic>;
       auto const to01 = [] (MatrixXb const & P) {return P.template cast<Real>().eval();};
+      auto const nonzero = [] (auto const & P) {return MatrixXd((P.array() != Real(0.0)).template cast<Real>());};
       MatrixXd const JF{to01(this->m_problem->dae_jacobian_pattern())};
       MatrixXd const HF{to01(this->m_problem->dae_hessian_pattern())};
       MatrixXd const HL{to01(this->m_problem->lagrange_hessian_pattern())};
-      MatrixXd Hinterval(MatrixXd::Zero(D, D));
+      SANDALS_ASSERT(JF.cols() == 2*N+U+NP && HF.cols() == 2*N+U+NP && HL.cols() == N+U+NP,
+        "Sandals::Collocation::build_patterns(): the patterns of the problem must be in the arguments extended by the parameters.");
+      MatrixXd Hinterval(MatrixXd::Zero(E, E));
       for (Integer i{0}; i < S; ++i) {
-        MatrixXd const P{(this->stage_map(i, Real(1.0)).array() != Real(0.0)).template cast<Real>()};
+        MatrixXd const P{nonzero(this->stage_map(i, Real(1.0)))};
         this->m_stage_pattern[i] = ((JF * P).array() != Real(0.0));
         Hinterval += P.transpose() * HF * P;
-        MatrixXd Q(N+U, D);
-        Q << P.topRows(N), P.bottomRows(U);
+        MatrixXd Q(N+U+NP, E);
+        Q << P.topRows(N), P.bottomRows(U+NP);
         Hinterval += Q.transpose() * HL * Q;
       }
       this->m_path_jpattern = this->m_problem->path_jacobian_pattern();
@@ -1547,24 +1675,28 @@ namespace Sandals
       this->m_bound_jpattern = this->m_problem->boundary_jacobian_pattern();
       this->m_bound_hpattern = this->m_problem->boundary_hessian_pattern();
       if (this->m_ng > 0) {
-        MatrixXd R(MatrixXd::Zero(N+U, D));
-        R.block(0, 0, N, N).setIdentity();
-        R.block(N, N + N*S, U, U).setIdentity();
+        MatrixXd const R{nonzero(node_path_map())};
         Hinterval += R.transpose() * to01(this->m_path_hpattern) * R;
         for (Integer i{0}; i < S; ++i) {
-          MatrixXd const Q{(this->stage_path_map(i).array() != Real(0.0)).template cast<Real>()};
+          MatrixXd const Q{nonzero(this->stage_path_map(i))};
           this->m_stage_path_pattern[i] = ((to01(this->m_path_jpattern) * Q).array() != Real(0.0));
           if (this->stage_point_path_number() > 0) {Hinterval += Q.transpose() * to01(this->m_path_hpattern) * Q;}
         }
       }
       this->m_state_jpattern = this->m_problem->state_jacobian_pattern();
       this->m_state_hpattern = this->m_problem->state_hessian_pattern();
-      if (this->m_nq > 0) {Hinterval.topLeftCorner(N, N) += to01(this->m_state_hpattern);} // on x_k
+      if (this->m_nq > 0) { // on x_k and p
+        MatrixXd const R{nonzero(node_state_map())};
+        Hinterval += R.transpose() * to01(this->m_state_hpattern) * R;
+      }
       this->m_interval_pattern = (Hinterval.array() != Real(0.0));
       this->m_inv_jpattern = this->m_problem->invariants_jacobian_pattern();
       MatrixXb identity(MatrixXb::Constant(N, N, false));
       for (Integer a{0}; a < N; ++a) {identity(a, a) = true;}
       this->m_cont_pattern = identity.array() || this->m_problem->invariants_hessian_pattern().array();
+      SANDALS_ASSERT((this->m_ng == 0 || this->m_path_jpattern.cols() == N+U+NP) &&
+        (this->m_nq == 0 || this->m_state_jpattern.cols() == N+NP) && (this->m_nb == 0 || this->m_bound_jpattern.cols() == 2*N+NP),
+        "Sandals::Collocation::build_patterns(): the patterns of the problem must be in the arguments extended by the parameters.");
     }
 
     /** Build the Jacobian sparsity pattern. */
@@ -1576,28 +1708,39 @@ namespace Sandals
       this->template jacobian_traversal<false>(nullptr, this->m_jac_rows, this->m_jac_cols, dummy);
     }
 
-    /** \return The NLP indices of the path constraints arguments [x_k, u_k] at node k. */
+    /** \return The NLP indices of the path constraints arguments [x_k, u_k, p] at node k. */
     std::vector<Integer> path_indices(Integer const k) const
     {
-      std::vector<Integer> idx(N+U);
+      std::vector<Integer> idx(N+U+NP);
       for (Integer a{0}; a < N; ++a) {idx[a] = this->x_index(k) + a;}
       for (Integer a{0}; a < U; ++a) {idx[N + a] = this->u_index(std::min(k, this->m_n-1)) + a;}
+      for (Integer a{0}; a < NP; ++a) {idx[N + U + a] = this->p_index() + a;}
       return idx;
     }
 
-    /** \return The NLP indices of the pure state constraints arguments x_k at node k. */
+    /** \return The NLP indices of the pure state constraints arguments [x_k, p] at node k. */
     std::vector<Integer> state_indices(Integer const k) const
     {
-      std::vector<Integer> idx(N);
+      std::vector<Integer> idx(N+NP);
       for (Integer a{0}; a < N; ++a) {idx[a] = this->x_index(k) + a;}
+      for (Integer a{0}; a < NP; ++a) {idx[N + a] = this->p_index() + a;}
       return idx;
     }
 
-    /** \return The NLP indices of the boundary arguments [x_0, x_n]. */
+    /** \return The NLP indices of the boundary arguments [x_0, x_n, p]. */
     std::vector<Integer> boundary_indices() const
     {
-      std::vector<Integer> idx(2*N);
+      std::vector<Integer> idx(2*N+NP);
       for (Integer a{0}; a < N; ++a) {idx[a] = this->x_index(0) + a; idx[N + a] = this->x_index(this->m_n) + a;}
+      for (Integer a{0}; a < NP; ++a) {idx[2*N + a] = this->p_index() + a;}
+      return idx;
+    }
+
+    /** \return The NLP indices of the parameters p. */
+    std::vector<Integer> p_indices() const
+    {
+      std::vector<Integer> idx(NP);
+      for (Integer a{0}; a < NP; ++a) {idx[a] = this->p_index() + a;}
       return idx;
     }
 
@@ -1638,6 +1781,30 @@ namespace Sandals
         "Sandals::Collocation::build_hessian_structure(): the interval blocks are not uniform.");
       for (Integer e{0}; e < block_nnz; ++e) {
         this->m_interval_entries.push_back({this->m_hess_rows[e] - this->x_index(0), this->m_hess_cols[e] - this->x_index(0), e});
+      }
+
+      // The border of each interval, the rows of the parameters against its variables (in the lower
+      // triangle, since the parameters come last), follows: uniform blocks as well, recorded once.
+      // Then the block of the parameters, and the blocks of the last node and of the boundary, with
+      // their entries on the parameters (merged with those already present).
+      this->m_border_entries.clear();
+      this->m_border_start = static_cast<Integer>(this->m_hess_rows.size());
+      if constexpr (NP > 0) {
+        for (Integer k{0}; k < this->m_n; ++k) {
+          for (Integer a{0}; a < NP; ++a) {
+            for (Integer c{0}; c < D; ++c) {
+              if (!this->m_interval_pattern(D + a, c)) {continue;}
+              Index const key{this->p_index() + a, this->x_index(k) + c};
+              Integer const offset{static_cast<Integer>(this->m_hess_rows.size())};
+              this->m_hess_map.emplace(key, offset);
+              this->m_hess_rows.push_back(key.first);
+              this->m_hess_cols.push_back(key.second);
+              if (k == 0) {this->m_border_entries.push_back({a, c, offset - this->m_border_start});}
+            }
+          }
+        }
+        MatrixXb const pp_pattern{this->m_interval_pattern.bottomRightCorner(NP, NP)};
+        this->add_hessian_block(this->p_indices(), &pp_pattern);
       }
       if (this->m_ng > 0) {this->add_hessian_block(this->path_indices(this->m_n), &this->m_path_hpattern);}
       if (this->m_nq > 0) {this->add_hessian_block(this->state_indices(this->m_n), &this->m_state_hpattern);}

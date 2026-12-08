@@ -83,6 +83,12 @@ namespace Sandals
   *
   * \note DAEs: the node values of the algebraic states only shift the stage variables of stiffly
   * accurate methods, so their initial value must be fixed by the boundary conditions.
+  * \note Static parameters (see Sandals::OptimalControlProblem) are not supported: the problem type
+  * has none (\f$ N_p = 0 \f$), so that a problem with parameters is rejected at compile time. They
+  * would need the sensitivities of every interval with respect to them (the derivatives of the end
+  * point and of the running cost, first and second order, as for the controls) from
+  * Sandals::ShootingInterval, which integrates the dynamics without parameters; use
+  * Sandals::Collocation for such problems.
   * \tparam Real The scalar number type.
   * \tparam S The number of stages of the Runge-Kutta method.
   * \tparam N The number of states.

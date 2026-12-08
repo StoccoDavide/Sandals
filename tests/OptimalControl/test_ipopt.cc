@@ -9,6 +9,7 @@
 \* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
 #include <fstream>
+#include <iomanip>
 #include <memory>
 
 #include <gtest/gtest.h>
@@ -831,6 +832,106 @@ TEST(Ipopt, PureStateConstraintWithInvariants) {
     } else if (k < n) {
       EXPECT_LT(lambda_h.norm(), 50.0*h);
     }
+  }
+}
+
+/*\
+ |  Static parameters
+\*/
+
+TEST(Ipopt, MinimumTimeByTimeScaling) {
+  // Free final time T = p by the time scaling t = p tau, tau in [0, 1]: the minimum-time rest-to-rest
+  // double integrator, |u| <= 1, has T* = 2 and the bang-bang control u = 1 on tau < 1/2, -1 after.
+  // With an even number of intervals the switch is a node, and the piecewise-quadratic states are
+  // integrated exactly: T and the controls are exact up to the tolerance of the solver.
+  Integer const n{20};
+  // IPOPT relaxes the bounds by 1e-8 (and T* by as much): not here, to check the exactness
+  IpoptOptions options{quiet_options()};
+  options.numerics["bound_relax_factor"] = 0.0;
+  auto const ocp{std::make_shared<MinimumTimeOCP>()};
+  Collocation<Real, 3, 2, 1, 0, 1> nlp(ocp, RadauIIA5Tableau<Real>(), n);
+  nlp.guess([] (Real t) {return Vector2(t, 1.0);}, [] (Real) {return Vector1(0.0);}, Vector1(1.5));
+  IpoptResult const result{ipopt_solve(nlp, options)};
+  ASSERT_TRUE(result.optimal());
+  VectorX const & z{nlp.guess()};
+  Real const T{nlp.p(z)(0)};
+  std::cout << "Minimum time: T = " << std::setprecision(16) << T << ", error " << std::abs(T - 2.0) << std::endl;
+  EXPECT_NEAR(T, 2.0, 1.0e-9);
+  EXPECT_NEAR(result.objective, 2.0, 1.0e-9);
+  Real u_error{0.0};
+  for (Integer k{0}; k < n; ++k) {u_error = std::max(u_error, std::abs(nlp.u(z, k)(0) - (k < n/2 ? 1.0 : -1.0)));}
+  std::cout << "Minimum time: max control error " << u_error << std::endl;
+  EXPECT_LT(u_error, 1.0e-7);
+  for (Integer k{0}; k <= n; ++k) { // x0 = (T tau)^2/2 on the first half, symmetric on the second
+    Real const tau{Real(k)/n}, s{tau <= 0.5 ? 2.0*tau*tau : 1.0 - 2.0*(1.0 - tau)*(1.0 - tau)};
+    EXPECT_NEAR(nlp.x(z, k)(0), s, 1.0e-8) << "node " << k;
+  }
+
+  // The same with the parameter scaled by its nominal magnitude
+  auto const scaled{std::make_shared<MinimumTimeOCP>()};
+  scaled->nominal(Vector2::Ones(), Vector1::Ones(), Vector1(4.0));
+  Collocation<Real, 3, 2, 1, 0, 1> nlp_scaled(scaled, RadauIIA5Tableau<Real>(), n);
+  nlp_scaled.enable_scaling();
+  ASSERT_TRUE(nlp_scaled.scaled());
+  nlp_scaled.guess([] (Real t) {return Vector2(t, 1.0);}, [] (Real) {return Vector1(0.0);}, Vector1(1.5));
+  ASSERT_TRUE(ipopt_solve(nlp_scaled, options).optimal());
+  EXPECT_NEAR(nlp_scaled.p(nlp_scaled.guess())(0), 2.0, 1.0e-9);
+}
+
+TEST(Ipopt, ParameterStationarity) {
+  // The stationarity of the Lagrangian in the parameters, with the multipliers read as those of the
+  // optimal control problem (Huber, Gerdts and Bertolazzi, 2018): the densities of the dynamics and
+  // of the mixed constraint g (at the stage points) are weighted by h_k b_i, the masses of the pure
+  // state constraint q (at the nodes) and the multipliers of the boundary conditions enter as they
+  // are,
+  //   d_p(phi + nu^T b) + sum_{k,i} h_k b_i (d_p L + d_p F^T mu + d_p g^T mu_g) + sum_k d_p q^T eta_k = 0.
+  // It holds to the tolerance of the solver, with no other factor of the step, on two meshes, and
+  // every term is of order one: the three scales are consistent.
+  RadauIIA5Tableau<Real> const tableau;
+  auto const ocp{std::make_shared<DragDesignOCP>()};
+  for (Integer const n : {20, 40}) {
+    SCOPED_TRACE("intervals " + std::to_string(n));
+    Collocation<Real, 3, 2, 1, 0, 1> nlp(ocp, tableau, n);
+    nlp.enable_stage_path(true, false);
+    nlp.guess([] (Real t) {return Vector2(0.8*t, 0.8);}, [] (Real) {return Vector1(0.0);}, Vector1(1.0));
+    IpoptResult const result{ipopt_solve(nlp, quiet_options())};
+    ASSERT_TRUE(result.optimal());
+    VectorX const & z{nlp.guess()};
+    auto const m{nlp.multipliers(result)};
+    Vector1 const p{nlp.p(z)};
+    Real const h{1.0/n};
+
+    // Both constraints active somewhere: the acceleration bound at the start, the speed on an arc
+    EXPECT_GT(m.path_stages.maxCoeff(), 1.0);
+    EXPECT_GT(m.state.maxCoeff(), 1.0e-2);
+    EXPECT_NEAR(m.parameters(0), 0.0, 1.0e-8); // no bounds on p
+
+    // The terms of the stationarity in p (the last column of the parametric derivatives)
+    VectorX const g_phi{ocp->parametric_mayer_gradient(nlp.x(z, 0), nlp.x(z, n), p)};
+    VectorX const g_b{ocp->parametric_boundary_conditions_jacobian(nlp.x(z, 0), nlp.x(z, n), p).rightCols<1>().transpose()*m.boundary};
+    Real const boundary{g_phi(4) + g_b(0)};
+    Real lagrange{0.0}, dynamics{0.0}, mixed{0.0}, pure{0.0};
+    for (Integer k{0}; k < n; ++k) {
+      Vector2 const x_k{nlp.x(z, k)};
+      Vector1 const u_k{nlp.u(z, k)};
+      auto const K_k{nlp.K(z, k)};
+      for (Integer i{0}; i < 3; ++i) {
+        Vector2 const x_i{x_k + K_k*tableau.A.row(i).transpose()};
+        Real const t_i{(k + tableau.c(i))*h}, w{h*tableau.b(i)};
+        lagrange += w*ocp->parametric_lagrange_gradient(x_i, u_k, p, t_i)(3);
+        dynamics += w*ocp->parametric_dae_jacobian(x_i, K_k.col(i)/h, u_k, p, t_i).col(5).dot(m.dynamics.col(k*3 + i));
+        mixed    += w*ocp->parametric_path_constraints_jacobian(x_i, u_k, p, t_i)(0, 3)*m.path_stages(0, k*3 + i);
+      }
+    }
+    for (Integer k{0}; k <= n; ++k) {
+      pure += ocp->parametric_state_constraints_jacobian(nlp.x(z, k), p, k*h)(0, 2)*m.state(0, k);
+    }
+    Real const residual{boundary + lagrange + dynamics + mixed + pure};
+    std::cout << "Parameter stationarity (n = " << n << ", p = " << p(0) << "): boundary " << boundary
+      << ", Lagrange " << lagrange << ", dynamics " << dynamics << ", mixed " << mixed << ", pure " << pure
+      << ", residual " << residual << std::endl;
+    for (Real const term : {boundary, lagrange, dynamics, mixed, pure}) {EXPECT_GT(std::abs(term), 5.0e-2);}
+    EXPECT_LT(std::abs(residual), 1.0e-9);
   }
 }
 
