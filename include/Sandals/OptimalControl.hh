@@ -41,6 +41,7 @@ namespace Sandals
   * \text{s.t.} & \mathbf{F}(\mathbf{x}, \mathbf{x}^{\prime}, \mathbf{u}, t) = \mathbf{0} \\
   * & \mathbf{b}_{\text{lo}} \leq \mathbf{b}(\mathbf{x}(t_0), \mathbf{x}(t_f)) \leq \mathbf{b}_{\text{up}} \\
   * & \mathbf{g}_{\text{lo}} \leq \mathbf{g}(\mathbf{x}, \mathbf{u}, t) \leq \mathbf{g}_{\text{up}} \\
+  * & \mathbf{q}_{\text{lo}} \leq \mathbf{q}(\mathbf{x}, t) \leq \mathbf{q}_{\text{up}} \\
   * & \mathbf{x}_{\text{lo}} \leq \mathbf{x} \leq \mathbf{x}_{\text{up}}, \quad
   * \mathbf{u}_{\text{lo}} \leq \mathbf{u} \leq \mathbf{u}_{\text{up}} \text{.}
   * \end{array}
@@ -48,7 +49,10 @@ namespace Sandals
   *
   * Only the functions values are mandatory when the corresponding terms are present. All first and
   * second derivatives default to central finite differences, override them to provide the exact ones.
-  * Every term defaults to "absent" (zero cost, no boundary conditions, no path constraints).
+  * Every term defaults to "absent" (zero cost, no boundary conditions, no path or state constraints).
+  * The path constraints \f$ \mathbf{g} \f$ are meant for the mixed constraints (with the controls or
+  * the algebraic states), the pure state constraints \f$ \mathbf{q} \f$ for those on the (differential)
+  * states only, which the transcriptions impose at the mesh nodes (see state_constraints_number()).
   *
   * The invariants of the system, if any, are enforced by the transcription at every mesh node after
   * the first one (see Sandals::Collocation); the boundary conditions must make the initial states
@@ -70,6 +74,7 @@ namespace Sandals
     using MatrixB  = Eigen::Matrix<Real, 2*N, 2*N>; /**< Boundary states Hessian type. */
     using VectorP  = Eigen::Vector<Real, N+U>; /**< Path variables vector type \f$ [\mathbf{x}; \mathbf{u}] \f$. */
     using MatrixP  = Eigen::Matrix<Real, N+U, N+U>; /**< Path variables Hessian type. */
+    using MatrixF  = Eigen::Matrix<Real, N, N>; /**< States Hessian type (of the pure state constraints). */
     using VectorX  = Eigen::Vector<Real, Eigen::Dynamic>; /**< Dynamic vector type. */
     using MatrixX  = Eigen::Matrix<Real, Eigen::Dynamic, Eigen::Dynamic>; /**< Dynamic matrix type. */
 
@@ -398,6 +403,74 @@ namespace Sandals
     }
 
     /*\
+     |  Pure state constraints
+    \*/
+
+    /**
+    * Get the number of pure state constraints (default zero).
+    *
+    * The pure state constraints \f$ \mathbf{q}_{\text{lo}} \leq \mathbf{q}(\mathbf{x}, t) \leq
+    * \mathbf{q}_{\text{up}} \f$ depend on the states only (for DAEs, on the differential states only),
+    * and are imposed by the transcriptions at the mesh nodes, both ends included. Unlike the mixed
+    * constraints, which contain the controls (or the algebraic states) and whose multipliers are
+    * densities, the multipliers of a pure state constraint of order one or more are the masses of a
+    * measure: they concentrate at the junction and contact points, where the costate jumps by \f$
+    * -\mathbf{Jq}_{\mathbf{x}}^\top \f$ times the mass (Huber, Gerdts and Bertolazzi, 2018). At a node
+    * they are imposed exactly where such masses live, and are not divided by the step.
+    * \return The number of pure state constraints.
+    */
+    virtual Integer state_constraints_number() const {return 0;}
+
+    /**
+    * Evaluate the pure state constraints \f$ \mathbf{q}(\mathbf{x}, t) \f$.
+    * \param[in] x States \f$ \mathbf{x} \f$.
+    * \param[in] t Independent variable (or time) \f$ t \f$.
+    * \return The pure state constraints value.
+    */
+    virtual VectorX state_constraints(VectorF const & /*x*/, Real const /*t*/) const
+    {return VectorX::Zero(0);}
+
+    /**
+    * Get the pure state constraints lower bounds (default \f$ -\infty \f$).
+    * \return The lower bounds (size \f$ n_q \f$).
+    */
+    virtual VectorX state_constraints_lower() const
+    {return VectorX::Constant(this->state_constraints_number(), -INFTY);}
+
+    /**
+    * Get the pure state constraints upper bounds (default zero, i.e., \f$ \mathbf{q} \leq \mathbf{0} \f$).
+    * \return The upper bounds (size \f$ n_q \f$).
+    */
+    virtual VectorX state_constraints_upper() const
+    {return VectorX::Zero(this->state_constraints_number());}
+
+    /**
+    * Evaluate the Jacobian of the pure state constraints with respect to \f$ \mathbf{x} \f$.
+    * \param[in] x States \f$ \mathbf{x} \f$.
+    * \param[in] t Independent variable (or time) \f$ t \f$.
+    * \return The Jacobian (size \f$ n_q \times N \f$).
+    */
+    virtual MatrixX state_constraints_jacobian(VectorF const & x, Real const t) const
+    {
+      return finite_differences_jacobian<Real, Eigen::Dynamic, N>([this, t] (VectorF const & w)
+        {return this->state_constraints(w, t);}, x, this->state_constraints_number());
+    }
+
+    /**
+    * Evaluate the Hessian of the weighted pure state constraints \f$ \boldsymbol{\lambda}^\top
+    * \mathbf{q} \f$ with respect to \f$ \mathbf{x} \f$.
+    * \param[in] x States \f$ \mathbf{x} \f$.
+    * \param[in] t Independent variable (or time) \f$ t \f$.
+    * \param[in] lambda Multipliers \f$ \boldsymbol{\lambda} \f$ (size \f$ n_q \f$).
+    * \return The (symmetric) Hessian (size \f$ N \times N \f$).
+    */
+    virtual MatrixF state_constraints_hessian(VectorF const & x, Real const t, VectorX const & lambda) const
+    {
+      return finite_differences_hessian<Real, N>([this, t, &lambda] (VectorF const & w)
+        {return VectorF(this->state_constraints_jacobian(w, t).transpose()*lambda);}, x);
+    }
+
+    /*\
      |  Structural sparsity patterns (default dense)
     \*/
 
@@ -421,6 +494,12 @@ namespace Sandals
 
     /** \return The structural pattern of the Hessian of any weighted sum of the path constraints in \f$ (\mathbf{x}, \mathbf{u}) \f$. */
     virtual MatrixXb path_hessian_pattern() const {return MatrixXb::Constant(N+U, N+U, true);}
+
+    /** \return The structural pattern of the Jacobian of the pure state constraints in \f$ \mathbf{x} \f$ (\f$ n_q \times N \f$). */
+    virtual MatrixXb state_jacobian_pattern() const {return MatrixXb::Constant(this->state_constraints_number(), N, true);}
+
+    /** \return The structural pattern of the Hessian of any weighted sum of the pure state constraints in \f$ \mathbf{x} \f$. */
+    virtual MatrixXb state_hessian_pattern() const {return MatrixXb::Constant(N, N, true);}
 
     /** \return The structural pattern of the Jacobian of the invariants in \f$ \mathbf{x} \f$ (\f$ M \times N \f$). */
     virtual MatrixXb invariants_jacobian_pattern() const {return MatrixXb::Constant(M, N, true);}

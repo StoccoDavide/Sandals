@@ -81,6 +81,25 @@ public:
   {return InvariantVector<T>(sin(x(0))*x(1)*x(1) + exp(x(1)));}
 };
 
+// A model with pure state constraints (the last template parameter), on the first and third states.
+class StateConstrainedAD : public OptimalControlProblemAD<StateConstrainedAD, 3, 1, 0, 0, 1, 2>
+{
+public:
+  StateConstrainedAD() : OptimalControlProblemAD("StateConstrainedAD", 0.0, 1.0) {}
+
+  template <typename T>
+  StateVector<T> dae(StateVector<T> const & x, StateVector<T> const & x_dot, ControlVector<T> const & u, T const &) const
+  {return StateVector<T>(x_dot(0) - x(1), x_dot(1) - u(0), x_dot(2) - x(0)*x(0));}
+
+  template <typename T>
+  PathVector<T> path(StateVector<T> const & x, ControlVector<T> const & u, T const &) const
+  {return PathVector<T>(x(1)*u(0));}
+
+  template <typename T>
+  StateConstraintVector<T> state(StateVector<T> const & x, T const & t) const
+  {return StateConstraintVector<T>(sin(x(0))*x(2) + t*x(0), x(2)*x(2));}
+};
+
 using Vector5 = Eigen::Vector<Real, 5>;
 using Vector1 = Eigen::Vector<Real, 1>;
 using VectorX = Eigen::Vector<Real, Eigen::Dynamic>;
@@ -132,6 +151,28 @@ TEST(AutoDiff, ProblemTermsMatchFiniteDifferences) {
   EXPECT_LT(error(ad.path_constraints_hessian(x, u, t, l_g), ad.Defaults::path_constraints_hessian(x, u, t, l_g)), 1.0e-6);
   EXPECT_EQ(ad.boundary_conditions_number(), 2);
   EXPECT_EQ(ad.path_constraints_number(), 1);
+}
+
+TEST(AutoDiff, PureStateConstraints) {
+  // The recorded pure state constraints against the finite differences defaults, and their patterns;
+  // a model without them (the default NQ = 0) has none
+  StateConstrainedAD ad;
+  using Defaults = OptimalControlProblem<Real, 3, 1>;
+  Eigen::Vector3d const x(0.3, -0.5, 0.8);
+  VectorX const l{{0.7, -1.1}};
+  Real const t{0.4};
+  EXPECT_EQ(ad.state_constraints_number(), 2);
+  EXPECT_LT(error(ad.state_constraints(x, t), VectorX{{std::sin(0.3)*0.8 + 0.4*0.3, 0.64}}), 1.0e-15);
+  EXPECT_LT(error(ad.state_constraints_jacobian(x, t), ad.Defaults::state_constraints_jacobian(x, t)), 1.0e-8);
+  EXPECT_LT(error(ad.state_constraints_hessian(x, t, l), ad.Defaults::state_constraints_hessian(x, t, l)), 1.0e-6);
+  Eigen::Matrix<bool, 2, 3> const J_pattern{{true, false, true}, {false, false, true}};
+  Eigen::Matrix<bool, 3, 3> const H_pattern{{true, false, true}, {false, false, false}, {true, false, true}};
+  EXPECT_EQ(ad.state_jacobian_pattern(), J_pattern);
+  EXPECT_EQ(ad.state_hessian_pattern(), H_pattern);
+  PendulumIndex1AD const none;
+  EXPECT_EQ(none.state_constraints_number(), 0);
+  EXPECT_EQ(none.state_constraints(Vector5::Zero(), 0.0).size(), 0);
+  EXPECT_EQ(none.state_jacobian_pattern().rows(), 0);
 }
 
 TEST(AutoDiff, ThirdDerivativesOfInvariants) {

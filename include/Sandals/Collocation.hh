@@ -56,12 +56,20 @@ namespace Sandals
   * \mathbf{K}_{k,i} - \mathbf{x}_{k+1} = \mathbf{0} \text{,}
   * \f]
   *
-  * followed by the boundary conditions and the path constraints at every mesh node (at the last node
+  * followed by the boundary conditions, the path constraints at every mesh node (at the last node
   * the controls of the last interval are used; a row is imposed where its bounds are not both
-  * infinite, see Sandals::OptimalControlProblem::stage_path_constraints_lower()) and, optionally
-  * (see enable_stage_path()), also at
-  * every stage point. The Lagrange term is integrated with the quadrature
-  * of the tableau at the stage nodes. The first derivatives (gradient and Jacobian) and the second
+  * infinite, see Sandals::OptimalControlProblem::stage_path_constraints_lower()), the pure state
+  * constraints \f$ \mathbf{q}(\mathbf{x}_k, t_k) \f$ at every mesh node \f$ k = 0, \dots, n \f$ and,
+  * optionally (see enable_stage_path()), the path constraints at every stage point (and then, if
+  * asked, at the stage points only). The constraints vector is
+  *
+  * \f[
+  * \mathbf{c} = [\text{dynamics}, \text{boundary}, \mathbf{g}\text{ at the nodes}, \mathbf{q}\text{ at
+  * the nodes}, \mathbf{g}\text{ at the stage points}, \text{invariants}] \text{,}
+  * \f]
+  *
+  * whose multipliers are read as those of the continuous problem by multipliers(). The Lagrange term
+  * is integrated with the quadrature of the tableau at the stage nodes. The first derivatives (gradient and Jacobian) and the second
   * derivatives (Hessian of the Lagrangian, lower triangle) are exact up to the derivatives provided
   * by the system and the problem. The sparsity patterns are fixed and computed once.
   *
@@ -84,8 +92,8 @@ namespace Sandals
   *
   * \f[
   * \mathbf{z} = [\dots, \mathbf{x}_n, \boldsymbol{\mu}_1, \dots, \boldsymbol{\mu}_n], \quad
-  * \mathbf{c} = [\text{dynamics}, \text{boundary}, \text{path}, \mathbf{h}(\mathbf{x}_1), \dots,
-  * \mathbf{h}(\mathbf{x}_n)] \text{.}
+  * \mathbf{c} = [\text{dynamics}, \text{boundary}, \text{path}, \text{state}, \mathbf{h}(\mathbf{x}_1),
+  * \dots, \mathbf{h}(\mathbf{x}_n)] \text{.}
   * \f]
   *
   * \note For DAEs the initial states must be consistent: the boundary conditions must also fix the
@@ -130,6 +138,7 @@ namespace Sandals
     Integer          m_n{0};     /**< Number of intervals. */
     Integer          m_nb{0};    /**< Number of boundary conditions. */
     Integer          m_ng{0};    /**< Number of path constraints. */
+    Integer          m_nq{0};    /**< Number of pure state constraints. */
     std::vector<Integer> m_node_rows;  /**< The path constraints imposed at the nodes (bounds not both infinite). */
     std::vector<Integer> m_stage_rows; /**< The path constraints imposed at the stage points (when enabled). */
     VectorX          m_guess;    /**< Initial guess of the NLP variables. */
@@ -137,12 +146,15 @@ namespace Sandals
     bool                    m_scaling{false}; /**< Scale the NLP by the nominal magnitudes of the problem. */
     bool                    m_sparsity{false}; /**< Use the structural patterns of the problem (otherwise dense blocks). */
     bool                    m_stage_path{false}; /**< Impose the path constraints also at the stage points. */
+    bool                    m_node_path{true};   /**< Impose the path constraints at the nodes. */
     using MatrixXb = Eigen::Matrix<bool, Eigen::Dynamic, Eigen::Dynamic>;
     std::array<MatrixXb, S> m_stage_pattern;    /**< Pattern of each stage block of the Jacobian (N x D). */
     MatrixXb                m_interval_pattern; /**< Pattern of the interval block of the Hessian (D x D). */
     MatrixXb                m_path_jpattern;    /**< Pattern of the path constraints Jacobian (NG x (N+U)). */
     MatrixXb                m_path_hpattern;    /**< Pattern of the path constraints Hessian ((N+U) x (N+U)). */
     std::array<MatrixXb, S> m_stage_path_pattern; /**< Pattern of the path constraints at each stage point (NG x D). */
+    MatrixXb                m_state_jpattern;   /**< Pattern of the pure state constraints Jacobian (NQ x N). */
+    MatrixXb                m_state_hpattern;   /**< Pattern of the pure state constraints Hessian (N x N). */
     MatrixXb                m_inv_jpattern;     /**< Pattern of the invariants Jacobian (M x N). */
     MatrixXb                m_cont_pattern;     /**< Pattern of the projected continuity block on x_{k+1} (N x N). */
     MatrixXb                m_bound_jpattern;   /**< Pattern of the boundary conditions Jacobian (NB x 2N). */
@@ -179,6 +191,7 @@ namespace Sandals
       this->m_n  = static_cast<Integer>(this->m_t_mesh.size()) - 1;
       this->m_nb = t_problem->boundary_conditions_number();
       this->m_ng = t_problem->path_constraints_number();
+      this->m_nq = t_problem->state_constraints_number();
       this->select_path_rows();
       this->build_patterns();
       this->build_jacobian_structure();
@@ -214,7 +227,8 @@ namespace Sandals
     /** \return The number of NLP constraints. */
     Integer constraints_number() const
     {
-      return this->m_n*C + this->m_nb + (this->m_n + 1)*this->node_path_number() + this->stage_path_number() + this->m_n*M;
+      return this->m_n*C + this->m_nb + (this->m_n + 1)*(this->node_path_number() + this->m_nq) +
+        this->stage_path_number() + this->m_n*M;
     }
 
     /**
@@ -248,11 +262,22 @@ namespace Sandals
     * controls \f$ \mathbf{u}_k \f$ of the interval. It is off by default. When the path constraints
     * involve states that vary within an interval (e.g., a bound on a thrust that depends on the
     * algebraic states), imposing them only at the nodes lets them be violated between the nodes.
+    *
+    * The path constraints can also be kept off the nodes altogether (t_nodes false), which is the
+    * natural place of the mixed constraints: a node pairs the states at the end of an interval with
+    * the controls of the next one, and the multipliers at the stage points approximate a density
+    * (see multipliers()). The constraints on the states only belong to the nodes instead, as pure
+    * state constraints (see Sandals::OptimalControlProblem::state_constraints_number()). Disabling
+    * the stage points restores the path constraints at the nodes, so that they are never dropped
+    * altogether.
     * \param[in] t_enable Whether the path constraints are also imposed at the stage points.
+    * \param[in] t_nodes Whether the path constraints are (still) imposed at the nodes (default true,
+    * ignored when the stage points are disabled).
     */
-    void enable_stage_path(bool const t_enable = true)
+    void enable_stage_path(bool const t_enable = true, bool const t_nodes = true)
     {
       this->m_stage_path = t_enable;
+      this->m_node_path  = t_nodes || !t_enable;
       this->select_path_rows();
       this->build_patterns();
       this->build_jacobian_structure();
@@ -274,6 +299,9 @@ namespace Sandals
     /** \return The path constraints imposed at the stage points (empty unless enabled). */
     std::vector<Integer> const & stage_path_rows() const {return this->m_stage_rows;}
 
+    /** \return The number of pure state constraints \f$ n_q \f$, imposed at each node. */
+    Integer state_constraints_number() const {return this->m_nq;}
+
     /** \return True if the scaling is enabled and the problem has nominal magnitudes other than one. */
     bool scaled() const
     {
@@ -285,9 +313,9 @@ namespace Sandals
     * scaled ones), as in Sandals::MultipleShooting: the states, the stage variables (increments of the
     * states) and the controls by the inverse of their nominal magnitudes; the stage equations
     * (residuals of the states derivatives) and the continuity conditions (differences of states) as
-    * the states. The multipliers of the projections, the invariants, the boundary conditions and the
-    * path constraints are not scaled here. The solver interface then scales down every row whose
-    * gradient is large (see Sandals::nlp_scaling()).
+    * the states. The multipliers of the projections, the invariants, the boundary conditions, the
+    * path constraints and the pure state constraints are not scaled here. The solver interface then
+    * scales down every row whose gradient is large (see Sandals::nlp_scaling()).
     * \param[out] z_scale The variables scaling factors.
     * \param[out] c_scale The constraints scaling factors.
     */
@@ -354,17 +382,24 @@ namespace Sandals
     Integer path_row(Integer const k) const {return this->m_n*C + this->m_nb + k*this->node_path_number();}
 
     /**
+    * \param[in] k Mesh node index (\f$ 0 \leq k \leq n \f$).
+    * \return The first row of the pure state constraints \f$ \mathbf{q}(\mathbf{x}_k, t_k) \f$ at the
+    * node (they follow the path constraints at the nodes).
+    */
+    Integer state_row(Integer const k) const {return this->path_row(this->m_n + 1) + k*this->m_nq;}
+
+    /**
     * \param[in] k Interval index.
     * \return The first row of the invariants \f$ \mathbf{h}(\mathbf{x}_{k+1}) \f$ (end of the interval).
     */
-    Integer invariants_row(Integer const k) const {return this->path_row(this->m_n + 1) + this->stage_path_number() + k*M;}
+    Integer invariants_row(Integer const k) const {return this->state_row(this->m_n + 1) + this->stage_path_number() + k*M;}
 
     /**
     * \param[in] k Interval index. \param[in] i Stage index.
     * \return The first row of the path constraints at the stage point (when enabled).
     */
     Integer stage_path_row(Integer const k, Integer const i) const
-    {return this->path_row(this->m_n + 1) + (k*S + i)*this->stage_point_path_number();}
+    {return this->state_row(this->m_n + 1) + (k*S + i)*this->stage_point_path_number();}
 
     /** \param[in] z NLP variables. \param[in] k Mesh node index. \return The states \f$ \mathbf{x}_k \f$. */
     VectorF x(VectorX const & z, Integer const k) const {return z.template segment<N>(this->x_index(k));}
@@ -573,6 +608,14 @@ namespace Sandals
           }
         }
       }
+      if (this->m_nq > 0) {
+        VectorX const q_lower{this->m_problem->state_constraints_lower()};
+        VectorX const q_upper{this->m_problem->state_constraints_upper()};
+        for (Integer k{0}; k <= this->m_n; ++k) {
+          c_lower.segment(this->state_row(k), this->m_nq) = q_lower;
+          c_upper.segment(this->state_row(k), this->m_nq) = q_upper;
+        }
+      }
     }
 
     /*\
@@ -685,6 +728,11 @@ namespace Sandals
           }
         }
       }
+      if (this->m_nq > 0) {
+        for (Integer k{0}; k <= this->m_n; ++k) {
+          c.segment(this->state_row(k), this->m_nq) = this->m_problem->state_constraints(this->x(z, k), this->m_t_mesh(k));
+        }
+      }
       return c;
     }
 
@@ -742,11 +790,19 @@ namespace Sandals
       }
 
       // Path constraints at the last node (variables x_n, u_{n-1})
-      if (this->m_ng > 0) {
+      if (this->node_path_number() > 0) {
         Integer const n{this->m_n};
         VectorX const lambda_g{this->path_multipliers(lambda, this->path_row(n), this->m_node_rows)};
         this->accumulate(this->path_indices(n), this->m_problem->path_constraints_hessian(
           this->x(z, n), this->u(z, n-1), this->m_t_mesh(n), lambda_g), values);
+      }
+
+      // Pure state constraints at the last node (variables x_n)
+      if (this->m_nq > 0) {
+        Integer const n{this->m_n};
+        VectorX const lambda_q{lambda.segment(this->state_row(n), this->m_nq)};
+        this->accumulate(this->state_indices(n), this->m_problem->state_constraints_hessian(
+          this->x(z, n), this->m_t_mesh(n), lambda_q), values);
       }
 
       // Projection on the invariants (variables x_{k+1}, mu_{k+1})
@@ -787,8 +843,143 @@ namespace Sandals
       return H;
     }
 
+    /*\
+     |  Multipliers of the continuous problem
+    \*/
+
+    /**
+    * \brief The multipliers of the NLP read as those of the optimal control problem.
+    *
+    * The NLP multipliers \f$ \boldsymbol{\lambda} \f$ are those of the Lagrangian \f$ f(\mathbf{z}) +
+    * \boldsymbol{\lambda}^\top\mathbf{c}(\mathbf{z}) \f$ (IPOPT's convention, see
+    * Sandals::IpoptResult). A constraint imposed at the points of the mesh enters the Lagrangian of
+    * the continuous problem in one of two ways, which set how its multipliers are read.
+    * - <b>Densities</b>: a constraint imposed in every interval, at the stage points, is the
+    *   quadrature of an integral term \f$ \int \boldsymbol{\mu}(t)^\top\mathbf{c}(t)\,\mathrm{d}t
+    *   \approx \sum_{k,i} h_k b_i\,\boldsymbol{\mu}(t_{k,i})^\top\mathbf{c}(t_{k,i}) \f$, with \f$
+    *   t_{k,i} = t_k + c_i h_k \f$. Its NLP multiplier is \f$ \boldsymbol{\lambda}_{k,i} = h_k b_i
+    *   \boldsymbol{\mu}(t_{k,i}) \f$, which vanishes as the mesh is refined: divided by the quadrature
+    *   weight \f$ h_k b_i \f$, it approximates the density \f$ \boldsymbol{\mu} \f$ independently of
+    *   the mesh. These are the dynamics (stage equations) and the mixed path constraints.
+    * - <b>Masses</b>: a pure state constraint is paired with a measure, \f$ \int
+    *   \mathbf{q}^\top\mathrm{d}\boldsymbol{\eta} \f$, which for a constraint of order one or more is
+    *   concentrated at the junction and contact points (Dirac deltas, where the costate jumps).
+    *   Imposed at the nodes, its NLP multiplier \f$ \boldsymbol{\eta}_k \f$ is the mass of the measure
+    *   at (or around) \f$ t_k \f$, and is not divided by the step: the masses of the few nodes around
+    *   a junction add up to the jump of the measure, whatever the mesh, while dividing them by \f$ h
+    *   \f$ would make them grow without bound as the mesh is refined.
+    *
+    * The constraints at a finite number of points (the continuity conditions, the boundary
+    * conditions and the projection on the invariants) are neither: their multipliers are values, and
+    * are returned as they are (the continuity ones as the costate).
+    *
+    * <b>Costate.</b> For an explicit ODE written as \f$ \mathbf{F} = \mathbf{x}^{\prime} -
+    * \mathbf{f}(\mathbf{x}, \mathbf{u}, t) \f$, the costate \f$ \mathbf{p} \f$ of the Hamiltonian \f$ H =
+    * L + \mathbf{p}^\top\mathbf{f} \f$, with \f$ \mathbf{p}^{\prime} = -\nabla_{\mathbf{x}}H \f$, is
+    * - \f$ \mathbf{p}(t_{k+1}^-) \approx \boldsymbol{\nu}_k \f$, the multiplier of the continuity
+    *   condition \f$ \mathbf{x}_k + \sum_i b_i\mathbf{K}_{k,i} - \mathbf{x}_{k+1} = \mathbf{0} \f$ of
+    *   the \f$ k \f$-th interval, which ends at \f$ t_{k+1} \f$. The stationarity of the Lagrangian in
+    *   \f$ \mathbf{x}_{k+1} \f$ gives \f$ \boldsymbol{\nu}_{k+1} = \boldsymbol{\nu}_k -
+    *   \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_{k+1} - \sum_i h b_i\nabla_{\mathbf{x}}H(t_{k+1,i})
+    *   \f$ (plus the path constraints at the node, if any): the jump of the masses at the node
+    *   followed by a Runge-Kutta step of the adjoint equation. So \f$ \boldsymbol{\nu}_k \f$ is the
+    *   costate before (left of) the masses at \f$ t_{k+1} \f$, and the costate after them is \f$
+    *   \mathbf{p}(t_k^+) = \mathbf{p}(t_k^-) - \mathbf{Jq}_{\mathbf{x}}^\top\boldsymbol{\eta}_k -
+    *   \mathbf{Jg}_{\mathbf{x}}^\top\boldsymbol{\lambda}_{g,k} \f$. The bounds on the states act as
+    *   pure state constraints too, with masses \f$ \mathbf{z}_U - \mathbf{z}_L \f$ (IPOPT's bound
+    *   multipliers, not used here).
+    * - \f$ \mathbf{p}(t_{k,i}) \approx -\boldsymbol{\mu}(t_{k,i}) \f$, minus the density of the
+    *   dynamics: the stationarity in \f$ \mathbf{K}_{k,j} \f$ gives \f$ \boldsymbol{\mu}_{k,j} +
+    *   \boldsymbol{\nu}_k = O(h_k) \f$ (exactly zero at the last stage of a stiffly accurate method,
+    *   where \f$ c_S = 1 \f$, if \f$ \nabla_{\mathbf{x}}H \f$ is constant over the interval). For an
+    *   implicit DAE the relation reads \f$ \mathbf{p} \approx -\mathbf{JF}_{\mathbf{x}^{\prime}}^\top
+    *   \boldsymbol{\mu} \f$.
+    * - \f$ \mathbf{p}(t_0^-) = -\nabla_{\mathbf{x}_0}(\phi + \boldsymbol{\lambda}_b^\top\mathbf{b}) \f$,
+    *   the transversality condition, which needs the gradients at the solution (see the overload of
+    *   multipliers() with the variables).
+    *
+    * These approximations converge with the order of the discrete adjoint scheme, which for the
+    * collocation methods (with \f$ \sum_i b_i a_{ij} = b_j(1 - c_j) \f$) is the order of the method
+    * on the smooth arcs (Hager, 2000).
+    */
+    struct Multipliers
+    {
+      MatrixXN dynamics;    /**< Densities of the stage equations \f$ \boldsymbol{\lambda}_{k,i}/(h_k b_i) \f$, column \f$ kS + i \f$ (\f$ N \times nS \f$). */
+      MatrixXN costate;     /**< Costate at the nodes \f$ \mathbf{p}(t_k^-) \f$ from the continuity multipliers, column \f$ k \f$ (\f$ N \times (n+1) \f$; the column of \f$ t_0 \f$ is NaN unless computed from the variables). */
+      MatrixX  path_stages; /**< Densities of the path constraints at the stage points \f$ \boldsymbol{\lambda}/(h_k b_i) \f$, column \f$ kS + i \f$ (\f$ n_g \times nS \f$, zero for the rows not imposed there). */
+      MatrixX  path_nodes;  /**< Multipliers of the path constraints at the nodes, as they are, column \f$ k \f$ (\f$ n_g \times (n+1) \f$, zero for the rows not imposed there). */
+      MatrixX  state;       /**< Masses of the pure state constraints at the nodes \f$ \boldsymbol{\eta}_k \f$, not divided by the step, column \f$ k \f$ (\f$ n_q \times (n+1) \f$). */
+      MatrixX  invariants;  /**< Multipliers of the invariants rows \f$ \mathbf{h}(\mathbf{x}_{k+1}) = \mathbf{0} \f$ of the projection, as they are, column \f$ k \f$ (\f$ M \times n \f$). */
+    };
+
+    /**
+    * Read the multipliers of the NLP as those of the optimal control problem (see Multipliers). The
+    * costate at \f$ t_0 \f$, which depends on the gradients of the boundary terms, is left NaN.
+    * \param[in] lambda The constraints multipliers, in IPOPT's convention and unscaled, as in
+    * Sandals::IpoptResult (IPOPT returns the multipliers of the unscaled problem also when the NLP is
+    * scaled, see enable_scaling()).
+    * \return The multipliers of the optimal control problem.
+    */
+    Multipliers multipliers(VectorX const & lambda) const
+    {
+      SANDALS_ASSERT(lambda.size() == this->constraints_number(), "Sandals::Collocation::multipliers(...): wrong size.");
+      Real const nan{std::numeric_limits<Real>::quiet_NaN()};
+      Integer const n{this->m_n};
+      Multipliers m;
+      m.dynamics.resize(N, n*S);
+      m.costate.resize(N, n + 1);
+      m.costate.col(0).setConstant(nan);
+      m.path_stages = MatrixX::Zero(this->m_ng, n*S);
+      m.path_nodes.resize(this->m_ng, n + 1);
+      m.state.resize(this->m_nq, n + 1);
+      m.invariants.resize(M, n);
+      for (Integer k{0}; k < n; ++k) {
+        Real const h_k{this->m_t_mesh(k+1) - this->m_t_mesh(k)};
+        for (Integer i{0}; i < S; ++i) {
+          // Quadrature weight of the stage point (a point of zero weight carries no density)
+          Real const weight{h_k * this->m_tableau.b(i)};
+          Real const scale{weight != Real(0.0) ? Real(1.0)/weight : nan};
+          m.dynamics.col(k*S + i) = scale * lambda.template segment<N>(this->stage_row(k, i));
+          if (this->stage_point_path_number() > 0) {
+            m.path_stages.col(k*S + i) = scale * this->path_multipliers(lambda, this->stage_path_row(k, i), this->m_stage_rows);
+          }
+        }
+        m.costate.col(k+1) = lambda.template segment<N>(this->continuity_row(k));
+        m.invariants.col(k) = lambda.template segment<M>(this->invariants_row(k));
+      }
+      for (Integer k{0}; k <= n; ++k) {
+        m.path_nodes.col(k) = this->path_multipliers(lambda, this->path_row(k), this->m_node_rows);
+        m.state.col(k) = lambda.segment(this->state_row(k), this->m_nq);
+      }
+      return m;
+    }
+
+    /**
+    * Read the multipliers of the NLP as those of the optimal control problem (see Multipliers),
+    * including the costate at \f$ t_0 \f$ from the transversality condition \f$ \mathbf{p}(t_0^-) =
+    * -\nabla_{\mathbf{x}_0}(\phi + \boldsymbol{\lambda}_b^\top\mathbf{b}) \f$: the left limit, before
+    * the masses at \f$ t_0 \f$, as at the other nodes. The multipliers of the bounds on \f$
+    * \mathbf{x}_0 \f$, if active, are not included.
+    * \param[in] z The NLP variables (the solution).
+    * \param[in] lambda The constraints multipliers (see the other overload).
+    * \return The multipliers of the optimal control problem.
+    */
+    Multipliers multipliers(VectorX const & z, VectorX const & lambda) const
+    {
+      Multipliers m{this->multipliers(lambda)};
+      VectorF const x_0{this->x(z, 0)};
+      VectorF const x_n{this->x(z, this->m_n)};
+      VectorF p_0{-this->m_problem->mayer_gradient(x_0, x_n).template head<N>()};
+      if (this->m_nb > 0) {
+        MatrixX const Jb{this->m_problem->boundary_conditions_jacobian(x_0, x_n)};
+        p_0 -= Jb.leftCols(N).transpose() * lambda.segment(this->boundary_row(), this->m_nb);
+      }
+      m.costate.col(0) = p_0;
+      return m;
+    }
+
   private:
-    using MatrixW  = Eigen::Matrix<Real, 2*N+U, 2*N+U>; /**< Hessian in the stage arguments (x, x', u). */
+    using MatrixW  =Eigen::Matrix<Real, 2*N+U, 2*N+U>; /**< Hessian in the stage arguments (x, x', u). */
     using MatrixPW = Eigen::Matrix<Real, 2*N+U, D>;     /**< Map from interval variables to stage arguments. */
     using MatrixPL = Eigen::Matrix<Real, N+U, D>;       /**< Map from interval variables to (x, u) arguments. */
     using MatrixD  = Eigen::Matrix<Real, D, D>;         /**< Hessian in the interval variables. */
@@ -849,7 +1040,8 @@ namespace Sandals
 
     /**
     * Hessian of the Lagrangian restricted to the variables of the \f$ k \f$-th interval: stage
-    * equations, Lagrange term at the stages, and path constraints at the node \f$ t_k \f$.
+    * equations, Lagrange term at the stages, path and pure state constraints at the node \f$ t_k \f$,
+    * and path constraints at the stage points.
     */
     MatrixD interval_hessian(VectorX const & z, Integer const k, Real const sigma, VectorX const & lambda) const
     {
@@ -881,14 +1073,22 @@ namespace Sandals
         }
       }
 
-      // Path constraints at the node t_k (arguments x_k and u_k)
+      // Path constraints at the node t_k (arguments x_k and u_k), and pure state constraints there
+      // (argument x_k, the first rows of the same linear map)
+      MatrixPL R(MatrixPL::Zero());
+      R.template block<N, N>(0, 0).setIdentity();
+      R.template block<U, U>(N, N + N*S).setIdentity();
+      SparseMap const R_sparse{R.sparseView()};
+      if (this->m_nq > 0) {
+        SparseMap const Rx_sparse{R.template topRows<N>().sparseView()};
+        VectorX const lambda_q{lambda.segment(this->state_row(k), this->m_nq)};
+        H += Rx_sparse.transpose() * MatrixX(this->m_problem->state_constraints_hessian(x_k, t_k, lambda_q) * Rx_sparse);
+      }
       if (this->m_ng > 0) {
-        MatrixPL R(MatrixPL::Zero());
-        R.template block<N, N>(0, 0).setIdentity();
-        R.template block<U, U>(N, N + N*S).setIdentity();
-        SparseMap const R_sparse{R.sparseView()};
-        VectorX const lambda_g{this->path_multipliers(lambda, this->path_row(k), this->m_node_rows)};
-        H += R_sparse.transpose() * MatrixX(this->m_problem->path_constraints_hessian(x_k, u_k, t_k, lambda_g) * R_sparse);
+        if (this->node_path_number() > 0) { // all zero multipliers otherwise
+          VectorX const lambda_g{this->path_multipliers(lambda, this->path_row(k), this->m_node_rows)};
+          H += R_sparse.transpose() * MatrixX(this->m_problem->path_constraints_hessian(x_k, u_k, t_k, lambda_g) * R_sparse);
+        }
         if (this->stage_point_path_number() > 0) {
           for (Integer i{0}; i < S; ++i) {
             SparseMap const Q_sparse{this->stage_path_map(i).sparseView()};
@@ -1052,6 +1252,17 @@ namespace Sandals
         }
       }
 
+      // Pure state constraints (blocks on x_k, within the pattern of the problem)
+      if (this->m_nq > 0) {
+        for (Integer k{0}; k <= this->m_n; ++k) {
+          MatrixX Jq(MatrixX::Zero(this->m_nq, N));
+          if constexpr (Values) {Jq = this->m_problem->state_constraints_jacobian(this->x(*z, k), this->m_t_mesh(k));}
+          for (Integer r{0}; r < this->m_nq; ++r) {
+            for (Integer c{0}; c < N; ++c) {if (this->m_state_jpattern(r, c)) {push(this->state_row(k) + r, this->x_index(k) + c, Jq(r, c));}}
+          }
+        }
+      }
+
       // Invariants at the end of each interval (dense blocks on x_{k+1})
       if constexpr (M > 0) {
         for (Integer k{0}; k < this->m_n; ++k) {
@@ -1070,7 +1281,7 @@ namespace Sandals
     * states, is meant for the stage points only, where the controls of the interval and the stage
     * values meet; a pure state constraint is meant for the nodes (see
     * Sandals::OptimalControlProblem::stage_path_constraints_lower()). The stage points are used
-    * only when enabled (see enable_stage_path()).
+    * only when enabled, and the nodes can be left out (see enable_stage_path()).
     */
     void select_path_rows()
     {
@@ -1084,7 +1295,9 @@ namespace Sandals
       this->m_node_rows.clear();
       this->m_stage_rows.clear();
       if (this->m_ng == 0) {return;}
-      this->m_node_rows = finite(this->m_problem->path_constraints_lower(), this->m_problem->path_constraints_upper());
+      if (this->m_node_path) {
+        this->m_node_rows = finite(this->m_problem->path_constraints_lower(), this->m_problem->path_constraints_upper());
+      }
       if (this->m_stage_path) {
         this->m_stage_rows = finite(this->m_problem->stage_path_constraints_lower(), this->m_problem->stage_path_constraints_upper());
       }
@@ -1108,8 +1321,8 @@ namespace Sandals
     /**
     * Build the structural patterns of the blocks from those of the problem: the stage blocks of the
     * Jacobian (the stage arguments are x_k + sum_j a_ij K_j, K_i/h and u_k), the interval block of the
-    * Hessian (the stage Hessians, the Lagrange term and the path constraints at the node, through the
-    * same linear maps), and the path, invariants and projection blocks.
+    * Hessian (the stage Hessians, the Lagrange term, and the path and pure state constraints at the
+    * node, through the same linear maps), and the path, state, invariants and projection blocks.
     */
     void build_patterns()
     {
@@ -1119,6 +1332,8 @@ namespace Sandals
         this->m_path_jpattern = MatrixXb::Constant(this->m_ng, N+U, true);
         this->m_path_hpattern = MatrixXb::Constant(N+U, N+U, true);
         for (Integer i{0}; i < S; ++i) {this->m_stage_path_pattern[i] = MatrixXb::Constant(this->m_ng, D, true);}
+        this->m_state_jpattern = MatrixXb::Constant(this->m_nq, N, true);
+        this->m_state_hpattern = MatrixXb::Constant(N, N, true);
         this->m_inv_jpattern = MatrixXb::Constant(M, N, true);
         this->m_cont_pattern = MatrixXb::Constant(N, N, true);
         this->m_bound_jpattern = MatrixXb::Constant(this->m_nb, 2*N, true);
@@ -1154,6 +1369,9 @@ namespace Sandals
           if (this->stage_point_path_number() > 0) {Hinterval += Q.transpose() * to01(this->m_path_hpattern) * Q;}
         }
       }
+      this->m_state_jpattern = this->m_problem->state_jacobian_pattern();
+      this->m_state_hpattern = this->m_problem->state_hessian_pattern();
+      if (this->m_nq > 0) {Hinterval.topLeftCorner(N, N) += to01(this->m_state_hpattern);} // on x_k
       this->m_interval_pattern = (Hinterval.array() != Real(0.0));
       this->m_inv_jpattern = this->m_problem->invariants_jacobian_pattern();
       MatrixXb identity(MatrixXb::Constant(N, N, false));
@@ -1176,6 +1394,14 @@ namespace Sandals
       std::vector<Integer> idx(N+U);
       for (Integer a{0}; a < N; ++a) {idx[a] = this->x_index(k) + a;}
       for (Integer a{0}; a < U; ++a) {idx[N + a] = this->u_index(std::min(k, this->m_n-1)) + a;}
+      return idx;
+    }
+
+    /** \return The NLP indices of the pure state constraints arguments x_k at node k. */
+    std::vector<Integer> state_indices(Integer const k) const
+    {
+      std::vector<Integer> idx(N);
+      for (Integer a{0}; a < N; ++a) {idx[a] = this->x_index(k) + a;}
       return idx;
     }
 
@@ -1226,6 +1452,7 @@ namespace Sandals
         this->m_interval_entries.push_back({this->m_hess_rows[e] - this->x_index(0), this->m_hess_cols[e] - this->x_index(0), e});
       }
       if (this->m_ng > 0) {this->add_hessian_block(this->path_indices(this->m_n), &this->m_path_hpattern);}
+      if (this->m_nq > 0) {this->add_hessian_block(this->state_indices(this->m_n), &this->m_state_hpattern);}
       if constexpr (M > 0) {
         for (Integer k{0}; k < this->m_n; ++k) {this->add_hessian_block(this->projection_indices(k));}
       }

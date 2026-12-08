@@ -41,6 +41,7 @@ namespace Sandals
   * template <typename T> T terminal_cost(x_ini, x_end) const;                // Mayer term phi
   * template <typename T> Eigen::Vector<T, NB> boundary(x_ini, x_end) const;  // boundary conditions b
   * template <typename T> Eigen::Vector<T, NG> path(x, u, t) const;           // path constraints g
+  * template <typename T> Eigen::Vector<T, NQ> state(x, t) const;             // pure state constraints q
   * \endcode
   *
   * with arguments of type Eigen::Vector<T, ...> and T for the time. The optional terms default to
@@ -57,8 +58,10 @@ namespace Sandals
   * \tparam M The number of invariants.
   * \tparam NB The number of boundary conditions.
   * \tparam NG The number of path constraints.
+  * \tparam NQ The number of pure state constraints (see
+  * Sandals::OptimalControlProblem::state_constraints_number()).
   */
-  template <typename Derived, Integer N, Integer U, Integer M = 0, Integer NB = 0, Integer NG = 0>
+  template <typename Derived, Integer N, Integer U, Integer M = 0, Integer NB = 0, Integer NG = 0, Integer NQ = 0>
   class OptimalControlProblemAD : public OptimalControlProblem<double, N, U, M>
   {
   public:
@@ -72,12 +75,14 @@ namespace Sandals
     using typename Base::MatrixB;
     using typename Base::VectorP;
     using typename Base::MatrixP;
+    using typename Base::MatrixF;
 
     template <typename T> using StateVector    = Eigen::Vector<T, N>;  /**< States of scalar type T. */
     template <typename T> using ControlVector  = Eigen::Vector<T, U>;  /**< Controls of scalar type T. */
     template <typename T> using InvariantVector = Eigen::Vector<T, M>; /**< Invariants of scalar type T. */
     template <typename T> using BoundaryVector = Eigen::Vector<T, NB>; /**< Boundary conditions of scalar type T. */
     template <typename T> using PathVector     = Eigen::Vector<T, NG>; /**< Path constraints of scalar type T. */
+    template <typename T> using StateConstraintVector = Eigen::Vector<T, NQ>; /**< Pure state constraints of scalar type T. */
 
     /*\
      |  Default (absent) optional terms, hidden by the derived class when defined
@@ -98,6 +103,9 @@ namespace Sandals
     template <typename T>
     PathVector<T> path(StateVector<T> const &, ControlVector<T> const &, T const &) const {return PathVector<T>::Zero();}
 
+    template <typename T>
+    StateConstraintVector<T> state(StateVector<T> const &, T const &) const {return StateConstraintVector<T>::Zero();}
+
   private:
     /** The controlled DAE system, evaluated through the recorded model. */
     class System;
@@ -112,6 +120,7 @@ namespace Sandals
       Tape terminal_cost;  // [x_ini, x_end] -> phi
       Tape boundary;       // [x_ini, x_end] -> b
       Tape path;           // [x, u, t]      -> g
+      Tape state;          // [x, t]         -> q
     };
 
     mutable std::unique_ptr<Tapes> m_tapes; /**< Recorded model (at the first use). */
@@ -152,6 +161,18 @@ namespace Sandals
     {
       if constexpr (NG == 0) {return MatrixXb::Constant(N + U, N + U, false);}
       else {return this->tapes().path.hessian_pattern().topLeftCorner(N + U, N + U);}
+    }
+
+    MatrixXb state_jacobian_pattern() const override
+    {
+      if constexpr (NQ == 0) {return MatrixXb(0, N);}
+      else {return this->tapes().state.jacobian_pattern().leftCols(N);}
+    }
+
+    MatrixXb state_hessian_pattern() const override
+    {
+      if constexpr (NQ == 0) {return MatrixXb::Constant(N, N, false);}
+      else {return this->tapes().state.hessian_pattern().topLeftCorner(N, N);}
     }
 
     MatrixXb invariants_jacobian_pattern() const override
@@ -234,6 +255,26 @@ namespace Sandals
     MatrixP path_constraints_hessian(VectorF const & x, VectorU const & u, double const t, VectorX const & lambda) const override
     {return this->tapes().path.hessian(join(x, u, t), lambda).template topLeftCorner<N+U, N+U>();}
 
+    Integer state_constraints_number() const override {return NQ;}
+
+    VectorX state_constraints(VectorF const & x, double const t) const override
+    {
+      if constexpr (NQ == 0) {return VectorX(0);}
+      else {return this->tapes().state.value(join(x, t));}
+    }
+
+    MatrixX state_constraints_jacobian(VectorF const & x, double const t) const override
+    {
+      if constexpr (NQ == 0) {return MatrixX(0, N);}
+      else {return this->tapes().state.jacobian(join(x, t)).leftCols(N);}
+    }
+
+    MatrixF state_constraints_hessian(VectorF const & x, double const t, VectorX const & lambda) const override
+    {
+      if constexpr (NQ == 0) {return MatrixF::Zero();}
+      else {return this->tapes().state.hessian(join(x, t), lambda).template topLeftCorner<N, N>();}
+    }
+
   private:
     Derived const & derived() const {return static_cast<Derived const &>(*this);}
 
@@ -290,6 +331,12 @@ namespace Sandals
         });
       }
 
+      if constexpr (NQ > 0) {
+        t.state.record(N + 1, [&model] (std::vector<AD> const & v) {
+          return to_std_vector(model.template state<AD>(segment<N>(v, 0), v[N]));
+        });
+      }
+
       if constexpr (M > 0) {
         t.invariants.record(N + 1, [&model] (std::vector<AD> const & v) {
           return to_std_vector(model.template invariants<AD>(segment<N>(v, 0), v[N]));
@@ -331,8 +378,8 @@ namespace Sandals
    |  The controlled DAE system of an OptimalControlProblemAD
   \*/
 
-  template <typename Derived, Integer N, Integer U, Integer M, Integer NB, Integer NG>
-  class OptimalControlProblemAD<Derived, N, U, M, NB, NG>::System : public Controlled<double, N, U, M>
+  template <typename Derived, Integer N, Integer U, Integer M, Integer NB, Integer NG, Integer NQ>
+  class OptimalControlProblemAD<Derived, N, U, M, NB, NG, NQ>::System : public Controlled<double, N, U, M>
   {
     using Base = Controlled<double, N, U, M>;
     using typename Base::VectorF;

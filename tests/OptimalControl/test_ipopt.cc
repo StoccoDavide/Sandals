@@ -403,6 +403,107 @@ TEST(Ipopt, DerivativeChecker) {
     << text.substr(0, std::min<std::size_t>(text.size(), 4000));
 }
 
+/*\
+ |  Multipliers of a pure state constraint (Huber, Gerdts and Bertolazzi, 2018, Section 6.1)
+\*/
+
+// Bryson-Denham problem with the state constraint y1 <= 1/9 written as a pure state constraint q,
+// imposed at the nodes
+class BrysonDenhamOCP : public DoubleIntegratorOCP
+{
+public:
+  static constexpr Real L{1.0/9.0}; // bound on y1
+
+  BrysonDenhamOCP() : DoubleIntegratorOCP(Vector2(0.0, 1.0), Vector2(0.0, -1.0)) {}
+
+  Integer state_constraints_number() const override {return 1;}
+  VectorX state_constraints(VectorF const & x, Real) const override {return VectorX::Constant(1, x(0));}
+  VectorX state_constraints_upper() const override {return VectorX::Constant(1, L);}
+  MatrixX state_constraints_jacobian(VectorF const &, Real) const override {return MatrixX{{1.0, 0.0}};}
+  MatrixF state_constraints_hessian(VectorF const &, Real, VectorX const &) const override {return MatrixF::Zero();}
+
+  // Analytic solution: control, states, and costate (p1 left of the jumps at 1/3 and 2/3)
+  static Real u(Real const t) {return t <= 1.0/3.0 ? 18.0*t - 6.0 : (t < 2.0/3.0 ? 0.0 : -18.0*t + 12.0);}
+  static Vector2 y(Real const t)
+  {
+    if (t <= 1.0/3.0) {Real const s{1.0 - 3.0*t}; return Vector2(L*(1.0 - s*s*s), s*s);}
+    if (t < 2.0/3.0) {return Vector2(L, 0.0);}
+    Real const s{3.0*t - 2.0};
+    return Vector2(L*(1.0 - s*s*s), -s*s);
+  }
+  static Vector2 p_left(Real const t) {return Vector2(t <= 1.0/3.0 + 1.0e-12 ? 18.0 : (t <= 2.0/3.0 + 1.0e-12 ? 0.0 : -18.0), -u(t));}
+};
+
+TEST(Ipopt, PureStateConstraintMultipliers) {
+  // Minimum energy with y1 <= 1/9, a state constraint of order 2: u = 18t - 6 on [0, 1/3], 0 on the
+  // boundary arc, 12 - 18t on [2/3, 1], J* = 4. The measure has masses 18 at 1/3 and at 2/3 and no
+  // density on the boundary arc; the costate p1 = 18 - eta jumps by -18 there, p2 = -u is continuous.
+  // With 60 intervals the junctions are the nodes 20 and 40. All the errors below are O(h^2) (the
+  // order of the piecewise-constant controls): they shrink by 4 when the mesh is halved.
+  Integer const n{60}, S{3}, j_1{20}, j_2{40};
+  Real const h{1.0/n};
+  RadauIIA5Tableau<Real> const tableau;
+  auto const solve = [&tableau, n] (std::shared_ptr<BrysonDenhamOCP> const & ocp, bool const scaling) {
+    auto nlp{std::make_unique<Collocation<Real, 3, 2, 1>>(ocp, tableau, n)};
+    nlp->enable_scaling(scaling);
+    nlp->guess([] (Real t) {return Vector2(0.0, 1.0 - 2.0*t);}, [] (Real) {return Vector1(-2.0);});
+    IpoptResult const result{ipopt_solve(*nlp, quiet_options())};
+    EXPECT_TRUE(result.optimal());
+    return std::make_pair(std::move(nlp), result);
+  };
+  auto const [nlp, result] = solve(std::make_shared<BrysonDenhamOCP>(), false);
+  ASSERT_TRUE(result.optimal());
+  EXPECT_EQ(nlp->state_constraints_number(), 1);
+  EXPECT_NEAR(result.objective, 4.0, 3.0e-3); // 4.0025
+
+  // Controls (at the midpoints) and states (at the nodes) against the analytic solution
+  VectorX const & z{nlp->guess()};
+  for (Integer k{0}; k < n; ++k) {EXPECT_NEAR(nlp->u(z, k)(0), BrysonDenhamOCP::u((k + 0.5)*h), 6.0e-3) << "interval " << k;}
+  for (Integer k{0}; k <= n; ++k) {EXPECT_LT((nlp->x(z, k) - BrysonDenhamOCP::y(k*h)).lpNorm<Eigen::Infinity>(), 1.0e-3) << "node " << k;}
+
+  // The masses of q: 18 around each junction (here all at the junction node, 18.0225), none elsewhere
+  auto const m{nlp->multipliers(z, result.lambda)};
+  Eigen::RowVectorXd const eta{m.state.row(0)};
+  EXPECT_TRUE((eta.array() >= -1.0e-12).all());
+  EXPECT_NEAR(eta.segment(j_1 - 3, 7).sum(), 18.0, 3.0e-2);
+  EXPECT_NEAR(eta.segment(j_2 - 3, 7).sum(), 18.0, 3.0e-2);
+  EXPECT_NEAR(eta.sum(), 36.0, 6.0e-2);
+  EXPECT_LT(eta.sum() - eta.segment(j_1 - 3, 7).sum() - eta.segment(j_2 - 3, 7).sum(), 1.0e-6);
+
+  // The costate at the nodes (left limits, node 0 from the boundary multipliers) and minus the
+  // densities of the dynamics at the stage points, away from the junctions
+  for (Integer k{0}; k <= n; ++k) {
+    if (std::abs(k - j_1) <= 1 || std::abs(k - j_2) <= 1) {continue;}
+    EXPECT_LT((m.costate.col(k) - BrysonDenhamOCP::p_left(k*h)).lpNorm<Eigen::Infinity>(), 3.0e-2) << "node " << k; // 0.0225
+    if (k == n) {continue;}
+    for (Integer i{0}; i < S; ++i) {
+      Real const t{(k + tableau.c(i))*h};
+      EXPECT_LT((m.dynamics.col(k*S + i) + BrysonDenhamOCP::p_left(t)).lpNorm<Eigen::Infinity>(), 3.0e-2) << "interval " << k;
+    }
+  }
+
+  // Both sides of the jumps: p1 drops by the mass at the node (exactly, since p1' = 0 between the
+  // nodes), by about 18; p2 = -u is continuous, zero at the junctions, and follows -u on both sides
+  for (Integer const j : {j_1, j_2}) {
+    EXPECT_NEAR(m.costate(0, j) - m.costate(0, j + 1), 18.0, 3.0e-2);
+    EXPECT_NEAR(m.costate(0, j) - eta(j) - m.costate(0, j + 1), 0.0, 1.0e-6);
+    for (Integer const k : {j - 1, j, j + 1}) {EXPECT_NEAR(m.costate(1, k), -BrysonDenhamOCP::u(k*h), 3.0e-2) << "node " << k;}
+  }
+  EXPECT_NEAR(m.costate(0, j_1), 18.0, 3.0e-2);
+  EXPECT_NEAR(m.costate(0, j_1 + 1), 0.0, 1.0e-6);
+  EXPECT_NEAR(m.costate(0, j_2 + 1), -18.0, 3.0e-2);
+
+  // The multipliers returned by IPOPT are those of the unscaled problem: the same with the scaling
+  auto const ocp_scaled{std::make_shared<BrysonDenhamOCP>()};
+  ocp_scaled->nominal(Vector2(0.1, 1.0), Vector1(10.0));
+  auto const [nlp_scaled, result_scaled] = solve(ocp_scaled, true);
+  ASSERT_TRUE(nlp_scaled->scaled());
+  auto const m_scaled{nlp_scaled->multipliers(result_scaled.lambda)};
+  EXPECT_LT((m_scaled.state - m.state).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  EXPECT_LT((m_scaled.costate.rightCols(n) - m.costate.rightCols(n)).lpNorm<Eigen::Infinity>(), 1.0e-6);
+  EXPECT_LT((m_scaled.dynamics - m.dynamics).lpNorm<Eigen::Infinity>(), 1.0e-6);
+}
+
 int main(int argc, char **argv) {
   testing::InitGoogleTest(&argc, argv);
   return RUN_ALL_TESTS();

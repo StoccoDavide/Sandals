@@ -47,18 +47,21 @@ Real rel_error(MatrixX const & a, MatrixX const & b) {return (a - b).norm() / st
 // Check sizes, sparsity patterns, and first/second derivatives of the transcription at a random point.
 template <Integer S, Integer N, Integer U, Integer M = 0, typename Problem>
 void check_transcription(std::shared_ptr<Problem> problem, Tableau<Real, S> const & tableau,
-  Integer const intervals, Real const tol, bool const stage_path = false, bool const sparsity = false)
+  Integer const intervals, Real const tol, bool const stage_path = false, bool const sparsity = false,
+  bool const nodes = true)
 {
   std::shared_ptr<OptimalControlProblem<Real, N, U, M>> const ocp{problem};
-  SCOPED_TRACE(ocp->name() + " with " + tableau.name + (stage_path ? " (stage path)" : "") + (sparsity ? " (sparse)" : ""));
+  SCOPED_TRACE(ocp->name() + " with " + tableau.name + (stage_path ? " (stage path)" : "") +
+    (nodes ? "" : " (not at the nodes)") + (sparsity ? " (sparse)" : ""));
   Collocation<Real, S, N, U, M> nlp(ocp, tableau, intervals);
   if (sparsity) {nlp.enable_sparsity();}
-  if (stage_path) {nlp.enable_stage_path();}
+  if (stage_path) {nlp.enable_stage_path(true, nodes);}
+  if (!nodes) {EXPECT_TRUE(nlp.node_path_rows().empty());}
 
   Integer const nz{nlp.variables_number()}, nc{nlp.constraints_number()};
   EXPECT_EQ(nz, intervals*(N + N*S + U) + N + intervals*M);
   EXPECT_EQ(nc, intervals*(N*S + N) + ocp->boundary_conditions_number() +
-    (intervals + 1)*static_cast<Integer>(nlp.node_path_rows().size()) +
+    (intervals + 1)*(static_cast<Integer>(nlp.node_path_rows().size()) + ocp->state_constraints_number()) +
     (stage_path ? intervals*S*static_cast<Integer>(nlp.stage_path_rows().size()) : 0) + intervals*M);
   EXPECT_LE(static_cast<Integer>(nlp.node_path_rows().size()), ocp->path_constraints_number());
 
@@ -192,6 +195,193 @@ TEST(Collocation, MixedAndPurePathConstraints) {
       EXPECT_EQ(c_l(nlp.stage_path_row(k, i)), -10.0);
     }
   }
+}
+
+/*\
+ |  Pure state constraints at the nodes
+\*/
+
+// Nonlinear pure state constraints on the first two states, with exact derivatives and a sparse
+// structure (the defaults of the problem are checked against them separately)
+template <typename Base>
+class WithStateConstraints : public Base
+{
+public:
+  using Base::Base;
+  using typename Base::VectorF;
+  using typename Base::MatrixF;
+  using typename Base::MatrixXb;
+  using Base::INFTY;
+  static constexpr Integer N{VectorF::RowsAtCompileTime};
+
+  Integer state_constraints_number() const override {return 2;}
+  VectorX state_constraints(VectorF const & x, Real t) const override
+  {return VectorX{{x(0)*x(1) + std::sin(t)*x(1)*x(1), x(0)*x(0)*x(0)}};}
+  VectorX state_constraints_lower() const override {return VectorX{{-1.0, -INFTY}};}
+  VectorX state_constraints_upper() const override {return VectorX{{1.0, 2.0}};}
+  MatrixX state_constraints_jacobian(VectorF const & x, Real t) const override
+  {
+    MatrixX J(MatrixX::Zero(2, N));
+    J(0, 0) = x(1); J(0, 1) = x(0) + 2.0*std::sin(t)*x(1);
+    J(1, 0) = 3.0*x(0)*x(0);
+    return J;
+  }
+  MatrixF state_constraints_hessian(VectorF const & x, Real t, VectorX const & l) const override
+  {
+    MatrixF H(MatrixF::Zero());
+    H(0, 0) = 6.0*x(0)*l(1);
+    H(0, 1) = H(1, 0) = l(0);
+    H(1, 1) = 2.0*std::sin(t)*l(0);
+    return H;
+  }
+  MatrixXb state_jacobian_pattern() const override
+  {
+    MatrixXb P(MatrixXb::Constant(2, N, false));
+    P(0, 0) = P(0, 1) = P(1, 0) = true;
+    return P;
+  }
+  MatrixXb state_hessian_pattern() const override
+  {
+    MatrixXb P(MatrixXb::Constant(N, N, false));
+    P.topLeftCorner(2, 2).setConstant(true);
+    return P;
+  }
+  // The same, with the derivatives and the patterns of the defaults
+  MatrixX default_jacobian(VectorF const & x, Real t) const {return Base::state_constraints_jacobian(x, t);}
+  MatrixF default_hessian(VectorF const & x, Real t, VectorX const & l) const {return Base::state_constraints_hessian(x, t, l);}
+};
+
+TEST(Collocation, StateConstraintsDerivatives) {
+  // Pure state constraints at the nodes, with the path constraints at the nodes, at the stage points
+  // as well, or at the stage points only; dense and sparse blocks
+  auto const vdp{std::make_shared<WithStateConstraints<VanDerPolOCP>>(1.0)};
+  for (bool const sparse : {false, true}) {
+    check_transcription<3, 2, 1>(vdp, RadauIIA5Tableau<Real>(), 3, 1.0e-6, false, sparse);
+    check_transcription<3, 2, 1>(vdp, RadauIIA5Tableau<Real>(), 3, 1.0e-6, true, sparse);
+    check_transcription<3, 2, 1>(vdp, RadauIIA5Tableau<Real>(), 3, 1.0e-6, true, sparse, false);
+    check_transcription<2, 2, 1>(vdp, GaussLegendre4Tableau<Real>(), 4, 1.0e-6, true, sparse, false);
+  }
+}
+
+TEST(Collocation, StateConstraintsWithInvariants) {
+  // Pendulum with invariants: the mixed constraint at the stage points only, the pure state
+  // constraints at the nodes, and the invariants rows after them
+  using Problem = WithStateConstraints<PendulumWithPath<PendulumSwingUpOCP<PendulumIndex1<2>>>>;
+  for (bool const sparse : {false, true}) {
+    check_transcription<3, 5, 1, 2>(std::make_shared<Problem>(2.0), RadauIIA5Tableau<Real>(), 3, 1.0e-5, false, sparse);
+    check_transcription<3, 5, 1, 2>(std::make_shared<Problem>(2.0), RadauIIA5Tableau<Real>(), 3, 1.0e-5, true, sparse, false);
+  }
+}
+
+TEST(Collocation, StateConstraintsDefaults) {
+  // The finite differences defaults of the problem agree with the exact derivatives, and by default
+  // a problem has no pure state constraints
+  WithStateConstraints<VanDerPolOCP> const ocp(1.0);
+  Eigen::Vector<Real, 2> const x(0.3, -0.7);
+  VectorX const l{{1.3, -0.8}};
+  EXPECT_LT(rel_error(ocp.default_jacobian(x, 0.4), ocp.state_constraints_jacobian(x, 0.4)), 1.0e-8);
+  EXPECT_LT(rel_error(ocp.default_hessian(x, 0.4, l), ocp.state_constraints_hessian(x, 0.4, l)), 1.0e-4);
+  VanDerPolOCP const none(1.0);
+  EXPECT_EQ(none.state_constraints_number(), 0);
+  EXPECT_EQ(none.state_jacobian_pattern().rows(), 0);
+  EXPECT_EQ(none.state_constraints_lower().size(), 0);
+}
+
+TEST(Collocation, StateConstraintsLayout) {
+  // Rows: dynamics, boundary, g at the nodes, q at the nodes, g at the stage points, invariants. The
+  // stage path constraints can be kept off the nodes, and the default keeps them there.
+  using Problem = WithStateConstraints<PendulumWithPath<PendulumSwingUpOCP<PendulumIndex1<2>>>>;
+  auto const ocp{std::make_shared<Problem>(2.0)};
+  RadauIIA5Tableau<Real> const tableau;
+  Integer const n{4}, nq{2};
+  Collocation<Real, 3, 5, 1, 2> nlp(ocp, tableau, n);
+  EXPECT_EQ(nlp.state_constraints_number(), nq);
+  EXPECT_EQ(nlp.node_path_number(), 1);
+  EXPECT_EQ(nlp.state_row(0), nlp.path_row(n + 1));
+  EXPECT_EQ(nlp.invariants_row(0), nlp.state_row(n + 1));
+  nlp.enable_stage_path();
+  EXPECT_EQ(nlp.node_path_number(), 1); // the default keeps the nodes
+  nlp.enable_stage_path(true, false);
+  EXPECT_EQ(nlp.node_path_number(), 0);
+  EXPECT_EQ(nlp.stage_point_path_number(), 1);
+  EXPECT_EQ(nlp.state_row(0), nlp.path_row(0));
+  EXPECT_EQ(nlp.stage_path_row(0, 0), nlp.state_row(n + 1));
+  EXPECT_EQ(nlp.invariants_row(0), nlp.stage_path_row(n - 1, 2) + 1);
+  EXPECT_EQ(nlp.invariants_row(n - 1) + 2, nlp.constraints_number());
+  nlp.enable_stage_path(false, false); // disabling the stage points restores the nodes
+  EXPECT_EQ(nlp.node_path_number(), 1);
+  nlp.enable_stage_path(true, false);
+
+  std::srand(11);
+  VectorX const z{VectorX::Random(nlp.variables_number())};
+  VectorX const c{nlp.constraints(z)};
+  VectorX z_l, z_u, c_l, c_u;
+  nlp.bounds(z_l, z_u, c_l, c_u);
+  Real const h{(ocp->t_end() - ocp->t_ini())/n};
+  for (Integer k{0}; k <= n; ++k) {
+    Eigen::Vector<Real, 5> const x_k{z.segment<5>(nlp.x_index(k))};
+    VectorX const q{ocp->state_constraints(x_k, ocp->t_ini() + k*h)};
+    for (Integer r{0}; r < nq; ++r) {
+      EXPECT_NEAR(c(nlp.state_row(k) + r), q(r), 1.0e-14);
+      EXPECT_EQ(c_l(nlp.state_row(k) + r), ocp->state_constraints_lower()(r));
+      EXPECT_EQ(c_u(nlp.state_row(k) + r), ocp->state_constraints_upper()(r));
+    }
+  }
+  for (Integer k{0}; k < n; ++k) {
+    for (Integer i{0}; i < 3; ++i) {
+      Eigen::Vector<Real, 5> x_i{z.segment<5>(nlp.x_index(k))};
+      for (Integer j{0}; j < 3; ++j) {x_i += tableau.A(i, j)*z.segment<5>(nlp.K_index(k, j));}
+      Eigen::Vector<Real, 1> const u_k{z.segment<1>(nlp.u_index(k))};
+      EXPECT_NEAR(c(nlp.stage_path_row(k, i)), ocp->path_constraints(x_i, u_k, ocp->t_ini() + (k + tableau.c(i))*h)(0), 1.0e-14);
+      EXPECT_EQ(c_u(nlp.stage_path_row(k, i)), 10.0);
+    }
+  }
+}
+
+TEST(Collocation, MultipliersLayout) {
+  // Each multiplier of the continuous problem is read from its NLP row: the densities divided by the
+  // quadrature weights, the masses and the other multipliers as they are
+  using Problem = WithStateConstraints<PendulumWithMixedPath<PendulumSwingUpOCP<PendulumIndex1<2>>>>;
+  auto const ocp{std::make_shared<Problem>(2.0)};
+  RadauIIA5Tableau<Real> const tableau;
+  Integer const n{4}, S{3};
+  Collocation<Real, 3, 5, 1, 2> nlp(ocp, tableau, n);
+  nlp.enable_stage_path();
+  VectorX const lambda{VectorX::LinSpaced(nlp.constraints_number(), 1.0, Real(nlp.constraints_number()))};
+  auto const at = [&lambda] (Integer const row) {return lambda(row);};
+  auto const m{nlp.multipliers(lambda)};
+  Real const h{(ocp->t_end() - ocp->t_ini())/n};
+  ASSERT_EQ(m.dynamics.cols(), n*S);
+  ASSERT_EQ(m.costate.cols(), n + 1);
+  ASSERT_EQ(m.state.rows(), 2);
+  ASSERT_EQ(m.path_nodes.rows(), 2);
+  EXPECT_TRUE(m.costate.col(0).array().isNaN().all());
+  for (Integer k{0}; k < n; ++k) {
+    for (Integer i{0}; i < S; ++i) {
+      Real const w{h*tableau.b(i)};
+      for (Integer a{0}; a < 5; ++a) {EXPECT_NEAR(m.dynamics(a, k*S + i), at(nlp.stage_row(k, i) + a)/w, 1.0e-12);}
+      EXPECT_NEAR(m.path_stages(0, k*S + i), at(nlp.stage_path_row(k, i))/w, 1.0e-12); // the mixed row
+      EXPECT_EQ(m.path_stages(1, k*S + i), 0.0);                                         // not imposed there
+    }
+    for (Integer a{0}; a < 5; ++a) {EXPECT_EQ(m.costate(a, k + 1), at(nlp.continuity_row(k) + a));}
+    for (Integer a{0}; a < 2; ++a) {EXPECT_EQ(m.invariants(a, k), at(nlp.invariants_row(k) + a));}
+  }
+  for (Integer k{0}; k <= n; ++k) {
+    EXPECT_EQ(m.path_nodes(0, k), 0.0);
+    EXPECT_EQ(m.path_nodes(1, k), at(nlp.path_row(k)));
+    for (Integer r{0}; r < 2; ++r) {EXPECT_EQ(m.state(r, k), at(nlp.state_row(k) + r));}
+  }
+
+  // With the variables, the costate at t_0 from the transversality condition: the pendulum fixes
+  // the initial states through the boundary conditions
+  std::srand(13);
+  VectorX const z{VectorX::Random(nlp.variables_number())};
+  auto const m0{nlp.multipliers(z, lambda)};
+  MatrixX const Jb{ocp->boundary_conditions_jacobian(nlp.x(z, 0), nlp.x(z, n))};
+  VectorX const p_0{-ocp->mayer_gradient(nlp.x(z, 0), nlp.x(z, n)).head<5>() -
+    Jb.leftCols(5).transpose()*lambda.segment(nlp.boundary_row(), ocp->boundary_conditions_number())};
+  EXPECT_LT((m0.costate.col(0) - p_0).norm(), 1.0e-12);
+  EXPECT_EQ(m0.costate.rightCols(n), m.costate.rightCols(n));
 }
 
 TEST(Collocation, StagePathConstraintsWithInvariants) {
