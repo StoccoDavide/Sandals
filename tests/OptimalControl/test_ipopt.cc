@@ -8,9 +8,11 @@
  * e-mail: davide.stocco@unitn.it                             e-mail: enrico.bertolazzi@unitn.it *
 \* * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * * */
 
+#include <cstdlib>
 #include <fstream>
 #include <iomanip>
 #include <memory>
+#include <string>
 
 #include <gtest/gtest.h>
 
@@ -503,6 +505,43 @@ TEST(Ipopt, PureStateConstraintMultipliers) {
   EXPECT_LT((m_scaled.state - m.state).lpNorm<Eigen::Infinity>(), 1.0e-6);
   EXPECT_LT((m_scaled.costate.rightCols(n) - m.costate.rightCols(n)).lpNorm<Eigen::Infinity>(), 1.0e-6);
   EXPECT_LT((m_scaled.dynamics - m.dynamics).lpNorm<Eigen::Infinity>(), 1.0e-6);
+}
+
+TEST(Ipopt, PureStateConstraintExport) {
+  // Not a check: with SANDALS_BRYSON_DIR set, writes the solutions of PureStateConstraintMultipliers
+  // with 30 and 120 intervals to <dir>/bryson_N<n>.csv, one row per node and stage point: t, node (1
+  // at the nodes), x = y1, v = y2, u, the costate p = (px, pv) left (_m) and right (_p) of the node
+  // (equal at the stage points, minus the densities of the dynamics; at t = 0 both are the right
+  // limit), and the mass eta of q at the node (zero at the stage points)
+  char const * dir{std::getenv("SANDALS_BRYSON_DIR")};
+  if (dir == nullptr) {GTEST_SKIP() << "SANDALS_BRYSON_DIR not set";}
+  RadauIIA5Tableau<Real> const tableau;
+  for (Integer const n : {30, 120}) {
+    Collocation<Real, 3, 2, 1> nlp(std::make_shared<BrysonDenhamOCP>(), tableau, n);
+    nlp.guess([] (Real t) {return Vector2(0.0, 1.0 - 2.0*t);}, [] (Real) {return Vector1(-2.0);});
+    IpoptResult const result{ipopt_solve(nlp, quiet_options())};
+    ASSERT_TRUE(result.optimal());
+    VectorX const & z{nlp.guess()};
+    auto const m{nlp.multipliers(z, result.lambda)};
+    auto const & t_mesh{nlp.t_mesh()};
+    std::ofstream out(std::string(dir) + "/bryson_N" + std::to_string(n) + ".csv");
+    out << std::setprecision(17) << "t,node,x,v,u,px_m,px_p,pv_m,pv_p,eta\n";
+    auto const row = [&out] (Real const t, bool const node, Vector2 const & x, Real const u, Vector2 const & p_m,
+      Vector2 const & p_p, Real const eta) {
+      out << t << "," << node << "," << x(0) << "," << x(1) << "," << u << "," << p_m(0) << "," << p_p(0) << ","
+          << p_m(1) << "," << p_p(1) << "," << eta << "\n";
+    };
+    row(t_mesh(0), true, nlp.x(z, 0), nlp.u(z, 0)(0), m.costate_right.col(0), m.costate_right.col(0), m.state(0, 0));
+    for (Integer k{0}; k < n; ++k) {
+      for (Integer i{0}; i < 2; ++i) { // the last stage point is the node k + 1
+        Vector2 x_i{nlp.x(z, k)};
+        for (Integer j{0}; j < 3; ++j) {x_i += tableau.A(i, j)*z.template segment<2>(nlp.K_index(k, j));}
+        Vector2 const p_i{-m.dynamics.col(3*k + i)};
+        row(t_mesh(k) + tableau.c(i)*(t_mesh(k + 1) - t_mesh(k)), false, x_i, nlp.u(z, k)(0), p_i, p_i, 0.0);
+      }
+      row(t_mesh(k + 1), true, nlp.x(z, k + 1), nlp.u(z, k)(0), m.costate.col(k + 1), m.costate_right.col(k + 1), m.state(0, k + 1));
+    }
+  }
 }
 
 TEST(Ipopt, StateBoundMultipliers) {
