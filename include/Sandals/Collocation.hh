@@ -57,7 +57,9 @@ namespace Sandals
   * \f]
   *
   * followed by the boundary conditions and the path constraints at every mesh node (at the last node
-  * the controls of the last interval are used) and, optionally (see enable_stage_path()), also at
+  * the controls of the last interval are used; a row is imposed where its bounds are not both
+  * infinite, see Sandals::OptimalControlProblem::stage_path_constraints_lower()) and, optionally
+  * (see enable_stage_path()), also at
   * every stage point. The Lagrange term is integrated with the quadrature
   * of the tableau at the stage nodes. The first derivatives (gradient and Jacobian) and the second
   * derivatives (Hessian of the Lagrangian, lower triangle) are exact up to the derivatives provided
@@ -128,6 +130,8 @@ namespace Sandals
     Integer          m_n{0};     /**< Number of intervals. */
     Integer          m_nb{0};    /**< Number of boundary conditions. */
     Integer          m_ng{0};    /**< Number of path constraints. */
+    std::vector<Integer> m_node_rows;  /**< The path constraints imposed at the nodes (bounds not both infinite). */
+    std::vector<Integer> m_stage_rows; /**< The path constraints imposed at the stage points (when enabled). */
     VectorX          m_guess;    /**< Initial guess of the NLP variables. */
 
     bool                    m_scaling{false}; /**< Scale the NLP by the nominal magnitudes of the problem. */
@@ -175,6 +179,7 @@ namespace Sandals
       this->m_n  = static_cast<Integer>(this->m_t_mesh.size()) - 1;
       this->m_nb = t_problem->boundary_conditions_number();
       this->m_ng = t_problem->path_constraints_number();
+      this->select_path_rows();
       this->build_patterns();
       this->build_jacobian_structure();
       this->build_hessian_structure();
@@ -209,7 +214,7 @@ namespace Sandals
     /** \return The number of NLP constraints. */
     Integer constraints_number() const
     {
-      return this->m_n*C + this->m_nb + (this->m_n + 1)*this->m_ng + this->stage_path_number() + this->m_n*M;
+      return this->m_n*C + this->m_nb + (this->m_n + 1)*this->node_path_number() + this->stage_path_number() + this->m_n*M;
     }
 
     /**
@@ -248,13 +253,26 @@ namespace Sandals
     void enable_stage_path(bool const t_enable = true)
     {
       this->m_stage_path = t_enable;
+      this->select_path_rows();
       this->build_patterns();
       this->build_jacobian_structure();
       this->build_hessian_structure();
     }
 
+    /** \return The number of path constraints imposed at each node. */
+    Integer node_path_number() const {return static_cast<Integer>(this->m_node_rows.size());}
+
+    /** \return The number of path constraints imposed at each stage point (zero unless enabled). */
+    Integer stage_point_path_number() const {return static_cast<Integer>(this->m_stage_rows.size());}
+
     /** \return The number of path constraints at the stage points (zero unless enabled). */
-    Integer stage_path_number() const {return this->m_stage_path ? this->m_n*S*this->m_ng : 0;}
+    Integer stage_path_number() const {return this->m_n*S*this->stage_point_path_number();}
+
+    /** \return The path constraints imposed at the nodes (indices in the problem's path constraints). */
+    std::vector<Integer> const & node_path_rows() const {return this->m_node_rows;}
+
+    /** \return The path constraints imposed at the stage points (empty unless enabled). */
+    std::vector<Integer> const & stage_path_rows() const {return this->m_stage_rows;}
 
     /** \return True if the scaling is enabled and the problem has nominal magnitudes other than one. */
     bool scaled() const
@@ -333,7 +351,7 @@ namespace Sandals
     Integer boundary_row() const {return this->m_n*C;}
 
     /** \param[in] k Mesh node index. \return The first row of the path constraints at the node. */
-    Integer path_row(Integer const k) const {return this->m_n*C + this->m_nb + k*this->m_ng;}
+    Integer path_row(Integer const k) const {return this->m_n*C + this->m_nb + k*this->node_path_number();}
 
     /**
     * \param[in] k Interval index.
@@ -345,7 +363,8 @@ namespace Sandals
     * \param[in] k Interval index. \param[in] i Stage index.
     * \return The first row of the path constraints at the stage point (when enabled).
     */
-    Integer stage_path_row(Integer const k, Integer const i) const {return this->path_row(this->m_n + 1) + (k*S + i)*this->m_ng;}
+    Integer stage_path_row(Integer const k, Integer const i) const
+    {return this->path_row(this->m_n + 1) + (k*S + i)*this->stage_point_path_number();}
 
     /** \param[in] z NLP variables. \param[in] k Mesh node index. \return The states \f$ \mathbf{x}_k \f$. */
     VectorF x(VectorX const & z, Integer const k) const {return z.template segment<N>(this->x_index(k));}
@@ -538,17 +557,18 @@ namespace Sandals
       if (this->m_ng > 0) {
         VectorX const g_lower{this->m_problem->path_constraints_lower()};
         VectorX const g_upper{this->m_problem->path_constraints_upper()};
+        Integer const gn{this->node_path_number()}, gs{this->stage_point_path_number()};
         for (Integer k{0}; k <= this->m_n; ++k) {
-          c_lower.segment(this->path_row(k), this->m_ng) = g_lower;
-          c_upper.segment(this->path_row(k), this->m_ng) = g_upper;
+          c_lower.segment(this->path_row(k), gn) = g_lower(this->m_node_rows);
+          c_upper.segment(this->path_row(k), gn) = g_upper(this->m_node_rows);
         }
-        if (this->m_stage_path) {
+        if (gs > 0) {
           VectorX const s_lower{this->m_problem->stage_path_constraints_lower()};
           VectorX const s_upper{this->m_problem->stage_path_constraints_upper()};
           for (Integer k{0}; k < this->m_n; ++k) {
             for (Integer i{0}; i < S; ++i) {
-              c_lower.segment(this->stage_path_row(k, i), this->m_ng) = s_lower;
-              c_upper.segment(this->stage_path_row(k, i), this->m_ng) = s_upper;
+              c_lower.segment(this->stage_path_row(k, i), gs) = s_lower(this->m_stage_rows);
+              c_upper.segment(this->stage_path_row(k, i), gs) = s_upper(this->m_stage_rows);
             }
           }
         }
@@ -648,10 +668,10 @@ namespace Sandals
       }
       if (this->m_ng > 0) {
         for (Integer k{0}; k <= this->m_n; ++k) {
-          c.segment(this->path_row(k), this->m_ng) =
-            this->m_problem->path_constraints(this->x(z, k), this->u(z, std::min(k, this->m_n-1)), this->m_t_mesh(k));
+          c.segment(this->path_row(k), this->node_path_number()) = this->m_problem->path_constraints(
+            this->x(z, k), this->u(z, std::min(k, this->m_n-1)), this->m_t_mesh(k))(this->m_node_rows);
         }
-        if (this->m_stage_path) {
+        if (this->stage_point_path_number() > 0) {
           for (Integer k{0}; k < this->m_n; ++k) {
             Real const t_k{this->m_t_mesh(k)}, h_k{this->m_t_mesh(k+1) - t_k};
             VectorF const x_k{this->x(z, k)};
@@ -659,8 +679,8 @@ namespace Sandals
             MatrixK const K_k{this->K(z, k)};
             for (Integer i{0}; i < S; ++i) {
               VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
-              c.segment(this->stage_path_row(k, i), this->m_ng) =
-                this->m_problem->path_constraints(x_i, u_k, t_k + this->m_tableau.c(i)*h_k);
+              c.segment(this->stage_path_row(k, i), this->stage_point_path_number()) =
+                this->m_problem->path_constraints(x_i, u_k, t_k + this->m_tableau.c(i)*h_k)(this->m_stage_rows);
             }
           }
         }
@@ -724,7 +744,7 @@ namespace Sandals
       // Path constraints at the last node (variables x_n, u_{n-1})
       if (this->m_ng > 0) {
         Integer const n{this->m_n};
-        VectorX const lambda_g{lambda.segment(this->path_row(n), this->m_ng)};
+        VectorX const lambda_g{this->path_multipliers(lambda, this->path_row(n), this->m_node_rows)};
         this->accumulate(this->path_indices(n), this->m_problem->path_constraints_hessian(
           this->x(z, n), this->u(z, n-1), this->m_t_mesh(n), lambda_g), values);
       }
@@ -867,13 +887,13 @@ namespace Sandals
         R.template block<N, N>(0, 0).setIdentity();
         R.template block<U, U>(N, N + N*S).setIdentity();
         SparseMap const R_sparse{R.sparseView()};
-        VectorX const lambda_g{lambda.segment(this->path_row(k), this->m_ng)};
+        VectorX const lambda_g{this->path_multipliers(lambda, this->path_row(k), this->m_node_rows)};
         H += R_sparse.transpose() * MatrixX(this->m_problem->path_constraints_hessian(x_k, u_k, t_k, lambda_g) * R_sparse);
-        if (this->m_stage_path) {
+        if (this->stage_point_path_number() > 0) {
           for (Integer i{0}; i < S; ++i) {
             SparseMap const Q_sparse{this->stage_path_map(i).sparseView()};
             VectorF const x_i{x_k + K_k * this->m_tableau.A.row(i).transpose()};
-            VectorX const lambda_gi{lambda.segment(this->stage_path_row(k, i), this->m_ng)};
+            VectorX const lambda_gi{this->path_multipliers(lambda, this->stage_path_row(k, i), this->m_stage_rows)};
             H += Q_sparse.transpose() * MatrixX(this->m_problem->path_constraints_hessian(x_i, u_k, t_k + this->m_tableau.c(i)*h_k, lambda_gi) * Q_sparse);
           }
         }
@@ -1007,12 +1027,13 @@ namespace Sandals
             Jg = this->m_problem->path_constraints_jacobian(this->x(*z, k), this->u(*z, std::min(k, this->m_n-1)), this->m_t_mesh(k));
           }
           std::vector<Integer> const idx(this->path_indices(k));
-          for (Integer r{0}; r < this->m_ng; ++r) {
-            for (Integer c{0}; c < N+U; ++c) {if (this->m_path_jpattern(r, c)) {push(this->path_row(k) + r, idx[c], Jg(r, c));}}
+          for (Integer q{0}; q < this->node_path_number(); ++q) {
+            Integer const r{this->m_node_rows[q]};
+            for (Integer c{0}; c < N+U; ++c) {if (this->m_path_jpattern(r, c)) {push(this->path_row(k) + q, idx[c], Jg(r, c));}}
           }
         }
         // At the stage points (blocks on the interval variables x_k, K_k, u_k)
-        if (this->m_stage_path) {
+        if (this->stage_point_path_number() > 0) {
           for (Integer k{0}; k < this->m_n; ++k) {
             for (Integer i{0}; i < S; ++i) {
               MatrixX Jgi(MatrixX::Zero(this->m_ng, D));
@@ -1022,8 +1043,9 @@ namespace Sandals
                 Jgi = this->m_problem->path_constraints_jacobian(x_i, this->u(*z, k), t_k + this->m_tableau.c(i)*h_k) * this->stage_path_map(i);
               }
               MatrixXb const & pattern{this->m_stage_path_pattern[i]};
-              for (Integer r{0}; r < this->m_ng; ++r) {
-                for (Integer c{0}; c < D; ++c) {if (pattern(r, c)) {push(this->stage_path_row(k, i) + r, this->x_index(k) + c, Jgi(r, c));}}
+              for (Integer q{0}; q < this->stage_point_path_number(); ++q) {
+                Integer const r{this->m_stage_rows[q]};
+                for (Integer c{0}; c < D; ++c) {if (pattern(r, c)) {push(this->stage_path_row(k, i) + q, this->x_index(k) + c, Jgi(r, c));}}
               }
             }
           }
@@ -1040,6 +1062,47 @@ namespace Sandals
           }
         }
       }
+    }
+
+    /**
+    * Select the path constraints imposed at the nodes and at the stage points: those whose bounds
+    * there are not both infinite. A mixed constraint, which contains the controls or the algebraic
+    * states, is meant for the stage points only, where the controls of the interval and the stage
+    * values meet; a pure state constraint is meant for the nodes (see
+    * Sandals::OptimalControlProblem::stage_path_constraints_lower()). The stage points are used
+    * only when enabled (see enable_stage_path()).
+    */
+    void select_path_rows()
+    {
+      auto const finite = [] (VectorX const & lower, VectorX const & upper) {
+        std::vector<Integer> rows;
+        for (Integer r{0}; r < lower.size(); ++r) {
+          if (std::isfinite(lower(r)) || std::isfinite(upper(r))) {rows.push_back(r);}
+        }
+        return rows;
+      };
+      this->m_node_rows.clear();
+      this->m_stage_rows.clear();
+      if (this->m_ng == 0) {return;}
+      this->m_node_rows = finite(this->m_problem->path_constraints_lower(), this->m_problem->path_constraints_upper());
+      if (this->m_stage_path) {
+        this->m_stage_rows = finite(this->m_problem->stage_path_constraints_lower(), this->m_problem->stage_path_constraints_upper());
+      }
+    }
+
+    /**
+    * Expand the multipliers of the path constraints imposed at a node or at a stage point to all the
+    * path constraints of the problem (zero for those not imposed there).
+    * \param[in] lambda The multipliers of the NLP constraints.
+    * \param[in] row The first row of the path constraints at the point.
+    * \param[in] rows The path constraints imposed at the point.
+    * \return The multipliers of the path constraints of the problem (size \f$ n_g \f$).
+    */
+    VectorX path_multipliers(VectorX const & lambda, Integer const row, std::vector<Integer> const & rows) const
+    {
+      VectorX lambda_g(VectorX::Zero(this->m_ng));
+      lambda_g(rows) = lambda.segment(row, static_cast<Integer>(rows.size()));
+      return lambda_g;
     }
 
     /**
@@ -1088,7 +1151,7 @@ namespace Sandals
         for (Integer i{0}; i < S; ++i) {
           MatrixXd const Q{(this->stage_path_map(i).array() != Real(0.0)).template cast<Real>()};
           this->m_stage_path_pattern[i] = ((to01(this->m_path_jpattern) * Q).array() != Real(0.0));
-          if (this->m_stage_path) {Hinterval += Q.transpose() * to01(this->m_path_hpattern) * Q;}
+          if (this->stage_point_path_number() > 0) {Hinterval += Q.transpose() * to01(this->m_path_hpattern) * Q;}
         }
       }
       this->m_interval_pattern = (Hinterval.array() != Real(0.0));

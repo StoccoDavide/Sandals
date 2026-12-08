@@ -58,7 +58,9 @@ void check_transcription(std::shared_ptr<Problem> problem, Tableau<Real, S> cons
   Integer const nz{nlp.variables_number()}, nc{nlp.constraints_number()};
   EXPECT_EQ(nz, intervals*(N + N*S + U) + N + intervals*M);
   EXPECT_EQ(nc, intervals*(N*S + N) + ocp->boundary_conditions_number() +
-    (intervals + 1 + (stage_path ? intervals*S : 0))*ocp->path_constraints_number() + intervals*M);
+    (intervals + 1)*static_cast<Integer>(nlp.node_path_rows().size()) +
+    (stage_path ? intervals*S*static_cast<Integer>(nlp.stage_path_rows().size()) : 0) + intervals*M);
+  EXPECT_LE(static_cast<Integer>(nlp.node_path_rows().size()), ocp->path_constraints_number());
 
   // Jacobian pattern: in range and without duplicates
   std::set<std::pair<Integer, Integer>> jac_set;
@@ -140,6 +142,58 @@ public:
   VectorX path_constraints_upper() const override {return VectorX::Constant(1, 10.0);}
 };
 
+// Pendulum with a mixed constraint (at the stage points only) and a pure state constraint (at the
+// nodes only), given by infinite bounds where they are not imposed
+template <typename Base>
+class PendulumWithMixedPath : public Base
+{
+public:
+  using Base::Base;
+  using VectorF = typename Base::VectorF;
+  using VectorU = typename Base::VectorU;
+  Integer path_constraints_number() const override {return 2;}
+  VectorX path_constraints(VectorF const & x, VectorU const & u, Real /*t*/) const override
+  {return VectorX{{x(0)*x(1) + u(0)*u(0), x(2)*x(2)}};}
+  VectorX path_constraints_lower() const override {return VectorX{{-INFTY, -10.0}};}
+  VectorX path_constraints_upper() const override {return VectorX{{INFTY, 10.0}};}
+  VectorX stage_path_constraints_lower() const override {return VectorX{{-10.0, -INFTY}};}
+  VectorX stage_path_constraints_upper() const override {return VectorX{{10.0, INFTY}};}
+};
+
+TEST(Collocation, MixedAndPurePathConstraints) {
+  // Each row is imposed only where its bounds are not both infinite: the mixed one at the stage
+  // points, the pure one at the nodes; the derivatives hold with the rows so selected
+  using Problem = PendulumWithMixedPath<PendulumSwingUpOCP<PendulumIndex1<2>>>;
+  check_transcription<3, 5, 1, 2>(std::make_shared<Problem>(2.0), RadauIIA5Tableau<Real>(), 3, 1.0e-5, true);
+  check_transcription<3, 5, 1, 2>(std::make_shared<Problem>(2.0), RadauIIA5Tableau<Real>(), 3, 1.0e-5, true, true);
+  auto const ocp{std::make_shared<Problem>(2.0)};
+  RadauIIA5Tableau<Real> const tableau;
+  Collocation<Real, 3, 5, 1, 2> nlp(ocp, tableau, 4);
+  EXPECT_EQ(nlp.node_path_rows(), std::vector<Integer>{1});
+  EXPECT_EQ(nlp.stage_path_number(), 0);
+  nlp.enable_stage_path();
+  EXPECT_EQ(nlp.stage_path_rows(), std::vector<Integer>{0});
+  EXPECT_EQ(nlp.stage_path_number(), 4*3);
+  std::srand(5);
+  VectorX const z{VectorX::Random(nlp.variables_number())};
+  VectorX const c{nlp.constraints(z)};
+  VectorX z_l, z_u, c_l, c_u;
+  nlp.bounds(z_l, z_u, c_l, c_u);
+  Real const h{(ocp->t_end() - ocp->t_ini())/4.0};
+  for (Integer k{0}; k < 4; ++k) {
+    Eigen::Vector<Real, 5> const x_k{z.segment<5>(nlp.x_index(k))};
+    Eigen::Vector<Real, 1> const u_k{z.segment<1>(nlp.u_index(k))};
+    EXPECT_NEAR(c(nlp.path_row(k)), ocp->path_constraints(x_k, u_k, ocp->t_ini() + k*h)(1), 1.0e-14);
+    EXPECT_EQ(c_u(nlp.path_row(k)), 10.0);
+    for (Integer i{0}; i < 3; ++i) {
+      Eigen::Vector<Real, 5> x_i{x_k};
+      for (Integer j{0}; j < 3; ++j) {x_i += tableau.A(i, j)*z.segment<5>(nlp.K_index(k, j));}
+      EXPECT_NEAR(c(nlp.stage_path_row(k, i)), ocp->path_constraints(x_i, u_k, ocp->t_ini() + (k + tableau.c(i))*h)(0), 1.0e-14);
+      EXPECT_EQ(c_l(nlp.stage_path_row(k, i)), -10.0);
+    }
+  }
+}
+
 TEST(Collocation, StagePathConstraintsWithInvariants) {
   check_transcription<3, 5, 1, 2>(std::make_shared<PendulumWithPath<PendulumSwingUpOCP<PendulumIndex1<2>>>>(2.0),
     RadauIIA5Tableau<Real>(), 3, 1.0e-5, true);
@@ -179,10 +233,9 @@ public:
 
 TEST(Collocation, StagePathBounds) {
   // By default the stage points take the bounds of the nodes; a problem can override them (here, the
-  // path constraint is left free at the stage points)
+  // path constraint is left free at the stage points, where it is then not imposed)
   RadauIIA5Tableau<Real> const tableau;
-  Real const inf{std::numeric_limits<Real>::infinity()};
-  auto const check = [&tableau, inf] (std::shared_ptr<OptimalControlProblem<Real, 2, 1>> const & ocp, bool const free) {
+  auto const check = [&tableau] (std::shared_ptr<OptimalControlProblem<Real, 2, 1>> const & ocp, bool const free) {
     Collocation<Real, 3, 2, 1> nlp(ocp, tableau, 4);
     nlp.enable_stage_path();
     VectorX z_l, z_u, c_l, c_u;
@@ -192,10 +245,11 @@ TEST(Collocation, StagePathBounds) {
       EXPECT_EQ(c_l(nlp.path_row(k)), g_l(0));
       EXPECT_EQ(c_u(nlp.path_row(k)), g_u(0));
     }
+    if (free) {EXPECT_EQ(nlp.stage_path_number(), 0); return;} // a free row is not imposed
     for (Integer k{0}; k < 4; ++k) {
       for (Integer i{0}; i < 3; ++i) {
-        EXPECT_EQ(c_l(nlp.stage_path_row(k, i)), free ? -inf : g_l(0));
-        EXPECT_EQ(c_u(nlp.stage_path_row(k, i)), free ? inf : g_u(0));
+        EXPECT_EQ(c_l(nlp.stage_path_row(k, i)), g_l(0));
+        EXPECT_EQ(c_u(nlp.stage_path_row(k, i)), g_u(0));
       }
     }
   };

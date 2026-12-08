@@ -348,7 +348,13 @@ namespace Sandals
     /**
     * Get the lower bounds of the path constraints at the stage points, used by the transcriptions
     * that also impose them there (default: the bounds at the nodes). A row with infinite bounds on
-    * both sides is not imposed at the stage points, e.g., an equality meant for the nodes only.
+    * both sides is not imposed at the stage points, e.g., an equality meant for the nodes only, and
+    * likewise at the nodes (see path_constraints_lower()). A mixed constraint, which contains the
+    * controls or the algebraic states, is best imposed at the stage points only (infinite bounds at
+    * the nodes): with piecewise-constant controls, a node pairs the states at the end of the previous
+    * interval, and the algebraic states of its last stage, with the controls of the next one. Its
+    * multipliers then approximate a density, divided by \f$ h_k b_i \f$. A pure state constraint is
+    * best imposed at the nodes only, where its multipliers approximate the masses of a measure.
     * \return The lower bounds (size \f$ n_g \f$).
     */
     virtual VectorX stage_path_constraints_lower() const {return this->path_constraints_lower();}
